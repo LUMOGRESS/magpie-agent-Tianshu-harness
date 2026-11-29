@@ -22,14 +22,17 @@ import { processExists } from "./proc.mjs";
 import {
   buildTianshuDesired,
   canonicalJSON,
+  isManagedChannelKey,
   modelsEquivalent,
   providerEquivalent,
+  resolveChannelPolicy,
 } from "./schema.mjs";
 import { canonicalTargetKey, discoverTargets } from "./targets.mjs";
 import { CONTROL_FILE } from "./tianshu.agent.js";
 
 const STATE_VERSION = 1;
 const RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const TRANSIENT_BRIDGE_ERRORS = new Set(["LOCKED", "CONCURRENT_EDIT"]);
 const activeBridges = new Map();
 
 const isPlainObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -375,6 +378,57 @@ function poolModelsFromKeysDoc(pkDoc, providerKey) {
   return out;
 }
 
+function isManagedModelRef(ref) {
+  if (typeof ref !== "string") return false;
+  const colon = ref.indexOf(":");
+  return colon > 0 && isManagedChannelKey(ref.slice(0, colon));
+}
+
+function collectOrphanedManagedKeys(cfg, pkDoc) {
+  const keys = new Set();
+  if (isPlainObject(cfg?.provider?.providers)) {
+    for (const k of Object.keys(cfg.provider.providers)) {
+      if (isManagedChannelKey(k)) keys.add(k);
+    }
+  }
+  if (isPlainObject(pkDoc?.providers)) {
+    for (const k of Object.keys(pkDoc.providers)) {
+      if (isManagedChannelKey(k)) keys.add(k);
+    }
+  }
+  return [...keys];
+}
+
+/** Shared default-reference health predicate used by both convergence and apply paths. */
+function analyzeDefaultRefs(cfg, prevManaged, wantKeys, want) {
+  const curDefaultProvider = isPlainObject(cfg?.provider) ? cfg.provider.default : undefined;
+  const defaultProviderBroken =
+    typeof curDefaultProvider !== "string" ||
+    !curDefaultProvider.trim() ||
+    ((prevManaged.has(curDefaultProvider) || isManagedChannelKey(curDefaultProvider)) &&
+      !wantKeys.has(curDefaultProvider));
+
+  const curDefaultModel = isPlainObject(cfg?.agent) ? cfg.agent.defaultModel : undefined;
+  let defaultModelBroken = false;
+  if (curDefaultModel !== undefined) {
+    if (typeof curDefaultModel !== "string" || !curDefaultModel.trim()) {
+      defaultModelBroken = true;
+    } else {
+      const colon = curDefaultModel.indexOf(":");
+      if (colon > 0) {
+        const provKey = curDefaultModel.slice(0, colon);
+        const modelId = curDefaultModel.slice(colon + 1);
+        if (prevManaged.has(provKey) || wantKeys.has(provKey) || isManagedChannelKey(provKey)) {
+          const listed = want.providersByKey[provKey]?.models ?? [];
+          defaultModelBroken = !listed.some((m) => m.id === modelId);
+        }
+      }
+    }
+  }
+
+  return { curDefaultProvider, defaultProviderBroken, curDefaultModel, defaultModelBroken };
+}
+
 /**
  * Checks whether a target root already satisfies `want`, accounting for
  * Tianshu 4.1.54's legitimate post-load migrations (`apiKey -> keyRef`,
@@ -386,24 +440,35 @@ function isTargetConverged(cfg, pkDoc, targetState, want) {
 
   const liveProviders = cfg.provider.providers;
   const wantKeys = new Set(want.channelKeys);
+  const prevManaged = new Set(targetState.managedProviders ?? []);
 
-  // Every previously managed provider no longer in `want` must already be gone.
-  for (const oldKey of targetState.managedProviders ?? []) {
+  // Every previously managed or orphaned managed provider no longer in `want` must already be gone.
+  for (const oldKey of prevManaged) {
     if (wantKeys.has(oldKey)) continue;
     if (hasOwn(liveProviders, oldKey)) return false;
     if (pkDoc?.providers && hasOwn(pkDoc.providers, oldKey)) return false;
   }
+  for (const k of Object.keys(liveProviders)) {
+    if (isManagedChannelKey(k) && !wantKeys.has(k)) return false;
+  }
+  if (isPlainObject(pkDoc?.providers)) {
+    for (const k of Object.keys(pkDoc.providers)) {
+      if (isManagedChannelKey(k) && !wantKeys.has(k)) return false;
+    }
+  }
 
-  // Every desired channel must match in config.json AND not be shadowed by stale provider-keys.json.
+  // Every desired channel must match in config.json AND not be shadowed/broken in provider-keys.json.
   for (const key of want.channelKeys) {
     const wantP = want.providersByKey[key];
     const liveP = liveProviders[key];
     if (!providerEquivalent(key, liveP, wantP, { allowKeyRef: true })) return false;
 
-    const pkEntries = pkDoc?.providers?.[key];
-    if (Array.isArray(pkEntries) && pkEntries.length > 0) {
+    if (pkDoc && isPlainObject(pkDoc.providers) && hasOwn(pkDoc.providers, key)) {
+      const pkEntries = pkDoc.providers[key];
+      if (!Array.isArray(pkEntries) || pkEntries.length === 0) return false;
       const credsOk = pkEntries.every((entry) => {
         if (!isPlainObject(entry)) return false;
+        if (entry.enabled === false) return false;
         const okKeyRef = entry.keyRef === key && !entry.apiKey && !entry.apiKeyEnv;
         const okInline = entry.apiKey === wantP.apiKey && !entry.keyRef && !entry.apiKeyEnv;
         return okKeyRef || okInline;
@@ -414,6 +479,20 @@ function isTargetConverged(cfg, pkDoc, targetState, want) {
         return false;
       }
     }
+  }
+
+  // Default provider / defaultModel must not be cleared or pointing to a removed managed target.
+  const { defaultProviderBroken, curDefaultModel, defaultModelBroken } = analyzeDefaultRefs(
+    cfg,
+    prevManaged,
+    wantKeys,
+    want,
+  );
+  if (defaultProviderBroken) return false;
+  if (want.defaultModel) {
+    if (defaultModelBroken || curDefaultModel === undefined) return false;
+  } else if (defaultModelBroken) {
+    return false;
   }
 
   return true;
@@ -441,16 +520,22 @@ function applyConnectToTarget(target, targetState, want) {
   if (!isPlainObject(cfg.provider)) cfg.provider = {};
   if (!isPlainObject(cfg.provider.providers)) cfg.provider.providers = {};
 
+  const orphanedManaged = collectOrphanedManagedKeys(cfg, pkDoc);
   const prevState = targetState
     ? clone(targetState)
     : {
         configPath: target.configPath,
         providerKeysPath: target.providerKeysPath,
         lastControlHash: null,
-        managedProviders: [],
-        beforeDefault: hasOwn(cfg.provider, "default") ? present(cfg.provider.default) : absent(),
+        managedProviders: orphanedManaged,
+        beforeDefault:
+          hasOwn(cfg.provider, "default") && !isManagedChannelKey(cfg.provider.default)
+            ? present(cfg.provider.default)
+            : absent(),
         beforeDefaultModel:
-          isPlainObject(cfg.agent) && hasOwn(cfg.agent, "defaultModel")
+          isPlainObject(cfg.agent) &&
+          hasOwn(cfg.agent, "defaultModel") &&
+          !isManagedModelRef(cfg.agent.defaultModel)
             ? present(cfg.agent.defaultModel)
             : absent(),
         createdAgentSection: !hasOwn(cfg, "agent"),
@@ -461,7 +546,7 @@ function applyConnectToTarget(target, targetState, want) {
       };
 
   const wantKeys = new Set(want.channelKeys);
-  const prevManaged = new Set(prevState.managedProviders ?? []);
+  const prevManaged = new Set([...(prevState.managedProviders ?? []), ...orphanedManaged]);
   let pkModified = false;
 
   // 1. Remove channels that disappeared from Magpie's catalog.
@@ -492,13 +577,15 @@ function applyConnectToTarget(target, targetState, want) {
   //    name === key, endpointNetworkPolicy, userSaved: true, fresh models).
   for (const key of want.channelKeys) {
     if (!hasOwn(prevState.beforeProviders, key)) {
-      prevState.beforeProviders[key] = hasOwn(cfg.provider.providers, key)
-        ? present(cfg.provider.providers[key])
-        : absent();
+      prevState.beforeProviders[key] =
+        !isManagedChannelKey(key) && hasOwn(cfg.provider.providers, key)
+          ? present(cfg.provider.providers[key])
+          : absent();
     }
     if (!hasOwn(prevState.beforeProviderKeys, key)) {
       const hasPkEntry = pkDoc && isPlainObject(pkDoc.providers) && hasOwn(pkDoc.providers, key);
-      prevState.beforeProviderKeys[key] = hasPkEntry ? present(pkDoc.providers[key]) : absent();
+      prevState.beforeProviderKeys[key] =
+        !isManagedChannelKey(key) && hasPkEntry ? present(pkDoc.providers[key]) : absent();
     }
 
     cfg.provider.providers[key] = clone(want.providersByKey[key]);
@@ -523,25 +610,12 @@ function applyConnectToTarget(target, targetState, want) {
     prevState.appliedDefault !== want.defaultProvider ||
     (prevState.appliedDefaultModel ?? null) !== (want.defaultModel ?? null);
 
-  const curDefaultProvider = cfg.provider.default;
-  const defaultProviderBroken =
-    typeof curDefaultProvider !== "string" ||
-    !curDefaultProvider ||
-    (prevManaged.has(curDefaultProvider) && !wantKeys.has(curDefaultProvider));
-
-  const curDefaultModel = isPlainObject(cfg.agent) ? cfg.agent.defaultModel : undefined;
-  let defaultModelBroken = false;
-  if (typeof curDefaultModel === "string") {
-    const colon = curDefaultModel.indexOf(":");
-    if (colon > 0) {
-      const provKey = curDefaultModel.slice(0, colon);
-      const modelId = curDefaultModel.slice(colon + 1);
-      if (prevManaged.has(provKey) || wantKeys.has(provKey)) {
-        const listed = want.providersByKey[provKey]?.models ?? [];
-        defaultModelBroken = !listed.some((m) => m.id === modelId);
-      }
-    }
-  }
+  const { defaultProviderBroken, curDefaultModel, defaultModelBroken } = analyzeDefaultRefs(
+    cfg,
+    prevManaged,
+    wantKeys,
+    want,
+  );
 
   if (selectionChanged || defaultProviderBroken || (defaultModelBroken && want.defaultModel)) {
     cfg.provider.default = want.defaultProvider;
@@ -557,7 +631,11 @@ function applyConnectToTarget(target, targetState, want) {
     hasOwn(cfg.agent, "defaultModel") &&
     (defaultModelBroken || (prevState.appliedDefaultModel && cfg.agent.defaultModel === prevState.appliedDefaultModel))
   ) {
-    if (prevState.beforeDefaultModel?.exists) cfg.agent.defaultModel = clone(prevState.beforeDefaultModel.value);
+    const validBeforeDefaultModel =
+      prevState.beforeDefaultModel?.exists &&
+      typeof prevState.beforeDefaultModel.value === "string" &&
+      prevState.beforeDefaultModel.value.trim().length > 0;
+    if (validBeforeDefaultModel) cfg.agent.defaultModel = clone(prevState.beforeDefaultModel.value);
     else delete cfg.agent.defaultModel;
   }
 
@@ -596,7 +674,7 @@ function applyDisconnectToTarget(targetState) {
   const pkRead = readJsonSafe(targetState.providerKeysPath);
   const changes = [];
 
-  const managed = targetState.managedProviders ?? [];
+  const managed = [...new Set([...(targetState.managedProviders ?? []), ...collectOrphanedManagedKeys(cfgRead?.data, pkRead?.data)])];
   const managedSet = new Set(managed);
 
   if (cfgRead) {
@@ -721,7 +799,7 @@ export function syncBridge(p = pathsFor(), discoverOpts = {}) {
 
     const state = readBridgeState(p);
     const controlRaw = readJsonSafe(p.control)?.data ?? null;
-    const want = buildTianshuDesired(controlRaw);
+    const want = buildTianshuDesired(controlRaw, { env: discoverOpts.env });
 
     const targetSummaries = [];
     const nextTargetsState = {};
@@ -859,12 +937,117 @@ export function syncBridge(p = pathsFor(), discoverOpts = {}) {
   }
 }
 
-/** Forces restoration of all tracked targets regardless of connection.json. */
-export function restoreBridge(p = pathsFor(), discoverOpts = {}) {
+function isControlActive(p, env) {
+  try {
+    const raw = readJsonSafe(p.control)?.data ?? null;
+    return Boolean(buildTianshuDesired(raw, { env }));
+  } catch {
+    return false;
+  }
+}
+
+function controlNeedsClear(p) {
+  try {
+    const raw = readTextSafe(p.control);
+    return raw !== null && raw.trim() !== "{}";
+  } catch {
+    return fs.existsSync(p.control);
+  }
+}
+
+function hasDanglingManagedRefs(cfg) {
+  if (!isPlainObject(cfg)) return false;
+  if (isPlainObject(cfg.provider) && hasOwn(cfg.provider, "default") && isManagedChannelKey(cfg.provider.default)) {
+    return true;
+  }
+  if (isPlainObject(cfg.agent) && hasOwn(cfg.agent, "defaultModel") && isManagedModelRef(cfg.agent.defaultModel)) {
+    return true;
+  }
+  return false;
+}
+
+function reapOrphanedManagedInTarget(target) {
+  assertNotSymlink(path.dirname(target.configPath), true);
+  const cfgRead = readJsonSafe(target.configPath);
+  const pkRead = readJsonSafe(target.providerKeysPath);
+  const orphaned = collectOrphanedManagedKeys(cfgRead?.data, pkRead?.data);
+  const danglingRefs = hasDanglingManagedRefs(cfgRead?.data);
+  if (orphaned.length === 0 && !danglingRefs) return { changes: [], reaped: [] };
+
+  const changes = [];
+  if (cfgRead) {
+    const cfg = clone(cfgRead.data);
+    let cfgModified = false;
+    if (isPlainObject(cfg.provider) && isPlainObject(cfg.provider.providers)) {
+      for (const key of orphaned) {
+        if (hasOwn(cfg.provider.providers, key)) {
+          delete cfg.provider.providers[key];
+          cfgModified = true;
+        }
+      }
+    }
+    if (isPlainObject(cfg.provider) && hasOwn(cfg.provider, "default") && isManagedChannelKey(cfg.provider.default)) {
+      delete cfg.provider.default;
+      cfgModified = true;
+    }
+    if (isPlainObject(cfg.agent) && hasOwn(cfg.agent, "defaultModel") && isManagedModelRef(cfg.agent.defaultModel)) {
+      delete cfg.agent.defaultModel;
+      cfgModified = true;
+    }
+    if (cfgModified) {
+      const afterCfgText = formatJson(cfg);
+      if (afterCfgText !== cfgRead.text) {
+        changes.push({ file: target.configPath, before: cfgRead.text, after: afterCfgText });
+      }
+    }
+  }
+  if (pkRead && isPlainObject(pkRead.data?.providers)) {
+    const pkDoc = clone(pkRead.data);
+    let pkModified = false;
+    for (const key of orphaned) {
+      if (hasOwn(pkDoc.providers, key)) {
+        delete pkDoc.providers[key];
+        pkModified = true;
+      }
+    }
+    if (pkModified) {
+      const afterPkText = formatJson(pkDoc);
+      if (afterPkText !== pkRead.text) {
+        changes.push({ file: target.providerKeysPath, before: pkRead.text, after: afterPkText });
+      }
+    }
+  }
+  return { changes, reaped: orphaned };
+}
+
+/**
+ * Forces restoration of all tracked targets regardless of connection.json,
+ * and reaps any orphaned `*-magpie` channels (or dangling managed defaults)
+ * in discovered targets even if `state.json` is absent. Pass `{ disconnect: true }`
+ * as the 3rd argument to also clear an active or malformed `connection.json`.
+ */
+export function restoreBridge(p = pathsFor(), discoverOpts = {}, { disconnect = false } = {}) {
   const stateExists = fs.existsSync(p.state);
   const pendingExists = fs.existsSync(p.pending);
-  if (!stateExists && !pendingExists) {
-    return { version: STATE_VERSION, state: "disconnected", restored: [] };
+  const controlActiveBefore = isControlActive(p, discoverOpts.env);
+  const needsControlClear = disconnect && controlNeedsClear(p);
+  const { targets, detected } = discoverTargets(discoverOpts);
+  const hasOrphanedInDiscovered = targets.some((t) => {
+    try {
+      const cfg = readJsonSafe(t.configPath)?.data ?? null;
+      const pk = readJsonSafe(t.providerKeysPath)?.data ?? null;
+      return collectOrphanedManagedKeys(cfg, pk).length > 0 || hasDanglingManagedRefs(cfg);
+    } catch {
+      return false;
+    }
+  });
+  if (!stateExists && !pendingExists && !needsControlClear && !hasOrphanedInDiscovered) {
+    return {
+      version: STATE_VERSION,
+      state: "disconnected",
+      restored: [],
+      controlStillConnected: controlActiveBefore,
+    };
   }
   const release = acquireLock(p.lock);
   try {
@@ -873,7 +1056,20 @@ export function restoreBridge(p = pathsFor(), discoverOpts = {}) {
     const allChanges = [];
     const restored = [];
     const remaining = {};
+    const handledKeys = new Set();
+    let reapHadError = false;
+
+    let controlDisconnected = false;
+    if (disconnect) {
+      const beforeControl = readTextSafe(p.control);
+      if (beforeControl !== null && beforeControl.trim() !== "{}") {
+        allChanges.push({ file: p.control, before: beforeControl, after: "{}\n" });
+        controlDisconnected = true;
+      }
+    }
+
     for (const [key, oldState] of Object.entries(state.targets)) {
+      handledKeys.add(key);
       try {
         const { changes } = applyDisconnectToTarget(oldState);
         allChanges.push(...changes);
@@ -883,13 +1079,28 @@ export function restoreBridge(p = pathsFor(), discoverOpts = {}) {
         restored.push({ configPath: oldState.configPath, status: "error", error: err?.message ?? String(err) });
       }
     }
+    for (const target of targets) {
+      if (handledKeys.has(target.key)) continue;
+      try {
+        const { changes, reaped } = reapOrphanedManagedInTarget(target);
+        if (changes.length > 0) {
+          allChanges.push(...changes);
+          restored.push({ configPath: target.configPath, status: "restored", reaped });
+        }
+      } catch (err) {
+        reapHadError = true;
+        restored.push({ configPath: target.configPath, status: "error", error: err?.message ?? String(err) });
+      }
+    }
     const nextState = Object.keys(remaining).length > 0 ? { version: STATE_VERSION, targets: remaining } : null;
-    commitChanges(p, allChanges, nextState);
-    const { targets, detected } = discoverTargets(discoverOpts);
+    if (allChanges.length > 0 || stateExists || pendingExists) {
+      commitChanges(p, allChanges, nextState);
+    }
+    const hasError = Object.keys(remaining).length > 0 || reapHadError;
     if (detected) {
       writeStatusIfChanged(p, {
         version: STATE_VERSION,
-        state: Object.keys(remaining).length > 0 ? "partial_error" : "disconnected",
+        state: hasError ? "partial_error" : "disconnected",
         detected,
         targets: targets.map((t) => ({
           source: t.source,
@@ -899,10 +1110,150 @@ export function restoreBridge(p = pathsFor(), discoverOpts = {}) {
         })),
       });
     }
-    return { version: STATE_VERSION, state: nextState ? "partial_error" : "disconnected", restored };
+    return {
+      version: STATE_VERSION,
+      state: hasError ? "partial_error" : "disconnected",
+      restored,
+      ...(controlDisconnected ? { controlDisconnected: true } : {}),
+      controlStillConnected: isControlActive(p, discoverOpts.env),
+    };
   } finally {
     release();
   }
+}
+
+/** Read-only health inspection of a single target root for `doctor.mjs`. */
+export function diagnoseTarget(target, targetState, want) {
+  const drifts = [];
+  let symlinkError = null;
+  try {
+    assertNotSymlink(path.dirname(target.configPath), true);
+    assertNotSymlink(target.configPath, false);
+    assertNotSymlink(target.providerKeysPath, false);
+  } catch (err) {
+    symlinkError = err?.message ?? String(err);
+  }
+
+  const configExists = fs.existsSync(target.configPath);
+  const providerKeysExists = fs.existsSync(target.providerKeysPath);
+
+  // Check directory writability (or nearest existing ancestor if target root not created yet).
+  let writable = true;
+  let probeDir = path.dirname(target.configPath);
+  while (probeDir && !fs.existsSync(probeDir)) {
+    const parent = path.dirname(probeDir);
+    if (parent === probeDir) break;
+    probeDir = parent;
+  }
+  try {
+    if (probeDir && fs.existsSync(probeDir)) {
+      fs.accessSync(probeDir, fs.constants.R_OK | fs.constants.W_OK);
+    }
+  } catch {
+    writable = false;
+  }
+
+  let parseError = null;
+  let cfg = null;
+  let pkDoc = null;
+  if (!symlinkError) {
+    try {
+      cfg = readJsonSafe(target.configPath)?.data ?? null;
+      pkDoc = readJsonSafe(target.providerKeysPath)?.data ?? null;
+    } catch (err) {
+      parseError = err?.message ?? String(err);
+    }
+  }
+
+  let converged = null;
+  if (!symlinkError && !parseError && want) {
+    converged = isTargetConverged(cfg, pkDoc, targetState, want);
+    if (!targetState) {
+      drifts.push("untracked_target");
+    } else if (targetState.lastControlHash !== want.hash) {
+      drifts.push("control_hash_changed");
+    }
+    const liveProviders = isPlainObject(cfg?.provider?.providers) ? cfg.provider.providers : {};
+    const wantKeys = new Set(want.channelKeys);
+    const prevManaged = new Set(targetState?.managedProviders ?? []);
+
+    for (const k of Object.keys(liveProviders)) {
+      if (isManagedChannelKey(k) && !wantKeys.has(k)) drifts.push(`orphaned_channel:${k}`);
+    }
+    if (isPlainObject(pkDoc?.providers)) {
+      for (const k of Object.keys(pkDoc.providers)) {
+        if (isManagedChannelKey(k) && !wantKeys.has(k)) drifts.push(`orphaned_provider_keys:${k}`);
+      }
+    }
+    for (const key of want.channelKeys) {
+      const wantP = want.providersByKey[key];
+      const liveP = liveProviders[key];
+      if (!liveP) {
+        drifts.push(`missing_channel:${key}`);
+        continue;
+      }
+      if (wantP.endpointNetworkPolicy && canonicalJSON(liveP.endpointNetworkPolicy ?? null) !== canonicalJSON(wantP.endpointNetworkPolicy)) {
+        drifts.push(`missing_endpoint_policy:${key}`);
+      }
+      if (wantP.userSaved === true && liveP.userSaved !== true) {
+        drifts.push(`userSaved_drift:${key}`);
+      }
+      if (!providerEquivalent(key, liveP, wantP, { allowKeyRef: true })) {
+        drifts.push(`provider_mismatch:${key}`);
+      }
+      if (pkDoc && isPlainObject(pkDoc.providers) && hasOwn(pkDoc.providers, key)) {
+        const pkEntries = pkDoc.providers[key];
+        if (!Array.isArray(pkEntries) || pkEntries.length === 0) {
+          drifts.push(`empty_provider_keys:${key}`);
+        } else {
+          if (pkEntries.some((e) => isPlainObject(e) && e.enabled === false)) {
+            drifts.push(`disabled_provider_key:${key}`);
+          }
+          const credsOk = pkEntries.every((entry) => {
+            if (!isPlainObject(entry)) return false;
+            const okKeyRef = entry.keyRef === key && !entry.apiKey && !entry.apiKeyEnv;
+            const okInline = entry.apiKey === wantP.apiKey && !entry.keyRef && !entry.apiKeyEnv;
+            return okKeyRef || okInline;
+          });
+          if (!credsOk) {
+            drifts.push(`invalid_provider_key_creds:${key}`);
+          }
+          const poolModels = poolModelsFromKeysDoc(pkDoc, key);
+          if (poolModels !== null && !modelsEquivalent(poolModels, wantP.models)) {
+            drifts.push(`stale_provider_keys_models:${key}`);
+          }
+        }
+      }
+    }
+    const { defaultProviderBroken, curDefaultModel, defaultModelBroken } = analyzeDefaultRefs(
+      cfg ?? {},
+      prevManaged,
+      wantKeys,
+      want,
+    );
+    if (defaultProviderBroken) drifts.push("broken_default_provider");
+    if ((want.defaultModel && (defaultModelBroken || curDefaultModel === undefined)) || (!want.defaultModel && defaultModelBroken)) {
+      drifts.push("broken_default_model");
+    }
+  } else if (!symlinkError && !parseError && !want) {
+    for (const k of collectOrphanedManagedKeys(cfg, pkDoc)) {
+      drifts.push(`orphaned_channel:${k}`);
+    }
+  }
+
+  return {
+    source: target.source,
+    rivetHome: target.rivetHome,
+    configPath: target.configPath,
+    configExists,
+    providerKeysExists,
+    writable,
+    symlinkError,
+    parseError,
+    converged,
+    drifts: [...new Set(drifts)],
+    managedProviders: targetState?.managedProviders ?? [],
+  };
 }
 
 /** Read-only status snapshot without mutating any Tianshu files. */
@@ -914,7 +1265,7 @@ export function inspectBridge(p = pathsFor(), discoverOpts = {}) {
   let controlError = null;
   try {
     const raw = readJsonSafe(p.control)?.data ?? null;
-    const want = buildTianshuDesired(raw);
+    const want = buildTianshuDesired(raw, { env: discoverOpts.env });
     if (want) {
       controlConnected = true;
       selectedModel = want.defaultModel ?? null;
@@ -967,20 +1318,29 @@ export function startBridge(
       console.error("Tianshu bridge sync paused; run `magpie-tianshu status` for details (configuration retained)."),
   } = {},
 ) {
-  const bridgeKey = canonicalTargetKey(p.state, discoverOpts.platform);
+  const effectiveDiscoverOpts = { nonBlockingRegistry: true, ...discoverOpts };
+  const isWin = (effectiveDiscoverOpts.platform ?? process.platform) === "win32";
+  const bridgeKey = canonicalTargetKey(p.state, effectiveDiscoverOpts.platform);
   if (activeBridges.has(bridgeKey)) return activeBridges.get(bridgeKey);
 
   let previousStamp = "";
   let previousError = "";
-  let consecutiveLockErrors = 0;
+  let consecutiveTransientErrors = 0;
   let watcher = null;
   let debounceTimer = null;
 
   const ensureWatcher = () => {
     if (watcher || !fs.existsSync(p.dir)) return;
+    const controlName = path.basename(p.control);
     try {
       watcher = fs.watch(p.dir, { persistent: false }, (_event, filename) => {
-        if (filename && filename !== path.basename(p.control)) return;
+        if (filename) {
+          const changedName = String(filename);
+          const matches = isWin
+            ? changedName.toLowerCase() === controlName.toLowerCase()
+            : changedName === controlName;
+          if (!matches) return;
+        }
         if (debounceTimer) clearTimeout(debounceTimer);
         debounceTimer = setTimeout(() => {
           debounceTimer = null;
@@ -1002,30 +1362,32 @@ export function startBridge(
   };
 
   const computeStamp = () => {
-    const { targets, detected } = discoverTargets(discoverOpts);
+    const { targets, detected } = discoverTargets(effectiveDiscoverOpts);
+    const policy = resolveChannelPolicy(effectiveDiscoverOpts.env);
     const files = [p.control, p.state, p.pending];
     for (const t of targets) {
       files.push(t.configPath, t.providerKeysPath);
     }
-    return `${detected ? "1" : "0"}|${targets.map((t) => t.key).join(",")}|${files.map(fileStamp).join("|")}`;
+    return `${detected ? "1" : "0"}|${policy.mode}:${policy.excludePrefixes.join(",")}|${targets.map((t) => t.key).join(",")}|${files.map(fileStamp).join("|")}`;
   };
 
   const tick = () => {
     try {
+      ensureWatcher();
       const stamp = computeStamp();
       if (stamp === previousStamp) return;
-      syncBridge(p, discoverOpts);
+      syncBridge(p, effectiveDiscoverOpts);
       previousStamp = computeStamp();
       previousError = "";
-      consecutiveLockErrors = 0;
+      consecutiveTransientErrors = 0;
       ensureWatcher();
     } catch (err) {
       previousStamp = "";
-      if (err?.code === "LOCKED") {
-        consecutiveLockErrors += 1;
-        if (consecutiveLockErrors < 3) return;
+      if (TRANSIENT_BRIDGE_ERRORS.has(err?.code)) {
+        consecutiveTransientErrors += 1;
+        if (consecutiveTransientErrors < 3) return;
       } else {
-        consecutiveLockErrors = 0;
+        consecutiveTransientErrors = 0;
       }
       const msg = err?.message ?? String(err);
       if (msg !== previousError) onError(err);

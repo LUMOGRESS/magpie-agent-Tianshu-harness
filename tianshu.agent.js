@@ -71,6 +71,8 @@ function normalizeModel(model) {
   const output = positiveInt(model.output);
   if (output !== undefined) out.output = output;
   if (model.images === true) out.images = true;
+  if (model.video === true || model.supportsVideo === true) out.video = true;
+  if (model.imageGen === true || model.supportsImageGen === true) out.imageGen = true;
 
   if (Array.isArray(model.efforts)) {
     const efforts = [...new Set(model.efforts.filter((e) => typeof e === "string" && e.trim()).map((e) => e.trim()))];

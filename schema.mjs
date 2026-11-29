@@ -35,12 +35,49 @@ export function channelKeyFor(modelId) {
     .replace(/[^a-z0-9-]+/g, "-")
     .replace(/-+/g, "-")
     .replace(/^-+|-+$/g, "");
-  return slug ? `${slug}${CHANNEL_SUFFIX}` : AUTO_CHANNEL;
+  if (slug) return `${slug}${CHANNEL_SUFFIX}`;
+  // Pure non-ASCII prefix (e.g. CJK subscription name): derive a stable ASCII
+  // hash slug so distinct non-ASCII groups do not collapse into auto-magpie.
+  const normalized = software.trim().normalize("NFC").toLowerCase();
+  if (/[\p{L}\p{N}]/u.test(normalized)) {
+    const digest = crypto.createHash("sha256").update(normalized).digest("hex").slice(0, 8);
+    return `ch-${digest}${CHANNEL_SUFFIX}`;
+  }
+  return AUTO_CHANNEL;
 }
 
 /** Reports whether a provider key belongs to this plugin's managed namespace. */
 export function isManagedChannelKey(key) {
   return typeof key === "string" && key.length > CHANNEL_SUFFIX.length && MANAGED_KEY_RE.test(key);
+}
+
+/** Extracts the lowercase subscription prefix before the first `/`, or `""` for bare ids. */
+export function modelPrefixOf(modelId) {
+  if (typeof modelId !== "string") return "";
+  const trimmed = modelId.trim();
+  const at = trimmed.indexOf("/");
+  if (at <= 0 || at === trimmed.length - 1) return "";
+  return trimmed.slice(0, at).trim().toLowerCase();
+}
+
+/** Reads optional channel organization policy from environment variables. */
+export function resolveChannelPolicy(env = process.env) {
+  const modeRaw =
+    typeof env?.MAGPIE_TIANSHU_CHANNEL_MODE === "string"
+      ? env.MAGPIE_TIANSHU_CHANNEL_MODE.trim().toLowerCase()
+      : "";
+  const mode = modeRaw === "single" ? "single" : "split";
+  const excludeRaw =
+    typeof env?.MAGPIE_TIANSHU_EXCLUDE_PREFIXES === "string" ? env.MAGPIE_TIANSHU_EXCLUDE_PREFIXES : "";
+  const excludePrefixes = [
+    ...new Set(
+      excludeRaw
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ].sort();
+  return { mode, excludePrefixes };
 }
 
 /** Validates an HTTP(S) gateway base URL and returns a parsed URL instance. */
@@ -160,6 +197,8 @@ export function buildTianshuModel(model) {
   }
 
   if (model.images === true) entry.supportsVision = true;
+  if (model.video === true || model.supportsVideo === true) entry.supportsVideo = true;
+  if (model.imageGen === true || model.supportsImageGen === true) entry.supportsImageGen = true;
 
   const capabilities = reasoningCapabilities(model.efforts);
   if (capabilities) entry.capabilities = capabilities;
@@ -207,8 +246,12 @@ export function canonicalJSON(value) {
  *
  * Returns `null` when disconnected (neither gatewayKey nor baseURL present).
  */
-export function buildTianshuDesired(control) {
+export function buildTianshuDesired(control, opts = {}) {
   if (!control || typeof control !== "object" || Array.isArray(control)) return null;
+
+  const policy = opts.policy ?? resolveChannelPolicy(opts.env ?? process.env);
+  const excludeSet = new Set(policy.excludePrefixes);
+  const channelFor = (id) => (policy.mode === "single" ? AUTO_CHANNEL : channelKeyFor(id));
 
   const hasGateway = typeof control.gatewayKey === "string" && control.gatewayKey.trim().length > 0;
   const hasBase = typeof control.baseURL === "string" && control.baseURL.trim().length > 0;
@@ -236,10 +279,14 @@ export function buildTianshuDesired(control) {
   const buckets = new Map();
   const seenPerChannel = new Map();
 
-  const addModel = (rawModel) => {
+  const addModel = (rawModel, { respectExclude = true } = {}) => {
     const entry = buildTianshuModel(rawModel);
     if (!entry) return;
-    const key = channelKeyFor(entry.id);
+    if (respectExclude && excludeSet.size > 0) {
+      const prefix = modelPrefixOf(entry.id);
+      if (prefix && excludeSet.has(prefix)) return;
+    }
+    const key = channelFor(entry.id);
     if (!buckets.has(key)) {
       buckets.set(key, []);
       seenPerChannel.set(key, new Set());
@@ -262,14 +309,17 @@ export function buildTianshuDesired(control) {
   // (or carries no id); never copy another model's limits/pricing onto it.
   const selectedId = hasModel ? control.model.trim() : "";
   if (selectedId) {
-    const key = channelKeyFor(selectedId);
+    const key = channelFor(selectedId);
     const already = seenPerChannel.get(key)?.has(selectedId);
     if (!already) {
+      const catalogMatch = (control.models ?? []).find(
+        (m) => m && typeof m === "object" && typeof m.id === "string" && m.id.trim() === selectedId,
+      );
       const hasRawInfo = control.modelInfo && typeof control.modelInfo === "object" && !Array.isArray(control.modelInfo);
       const infoMatches =
         hasRawInfo && (control.modelInfo.id === undefined || control.modelInfo.id === "" || control.modelInfo.id === selectedId);
-      const info = infoMatches ? { ...control.modelInfo, id: selectedId } : { id: selectedId };
-      addModel(info);
+      const info = catalogMatch ?? (infoMatches ? { ...control.modelInfo, id: selectedId } : { id: selectedId });
+      addModel(info, { respectExclude: false });
     }
   }
 
@@ -306,7 +356,7 @@ export function buildTianshuDesired(control) {
   let defaultProvider;
   let defaultModel;
   if (selectedId) {
-    defaultProvider = channelKeyFor(selectedId);
+    defaultProvider = channelFor(selectedId);
     defaultModel = `${defaultProvider}:${selectedId}`;
   } else {
     const firstWithModels = order.find((k) => Array.isArray(providersByKey[k].models) && providersByKey[k].models.length > 0);
@@ -316,9 +366,19 @@ export function buildTianshuDesired(control) {
     }
   }
 
+  const hasCustomPolicy = policy.mode !== "split" || policy.excludePrefixes.length > 0;
   const hash = crypto
     .createHash("sha256")
-    .update(canonicalJSON({ baseUrl, gatewayKey, providersByKey, defaultProvider, defaultModel }))
+    .update(
+      canonicalJSON({
+        baseUrl,
+        gatewayKey,
+        providersByKey,
+        defaultProvider,
+        defaultModel,
+        ...(hasCustomPolicy ? { policy } : {}),
+      }),
+    )
     .digest("hex");
 
   return {
@@ -328,6 +388,7 @@ export function buildTianshuDesired(control) {
     channelKeys: order,
     defaultProvider,
     defaultModel,
+    policy,
     hash,
   };
 }
@@ -354,6 +415,8 @@ export function normalizeModelForCompare(model) {
   const maxTokens = Math.min(rawMax, contextWindow);
   const out = { id: model.id, contextWindow, maxTokens };
   if (model.supportsVision === true) out.supportsVision = true;
+  if (model.supportsVideo === true) out.supportsVideo = true;
+  if (model.supportsImageGen === true) out.supportsImageGen = true;
   if (model.deprecated === true) out.deprecated = true;
   if (typeof model.deprecationNote === "string" && model.deprecationNote) {
     out.deprecationNote = model.deprecationNote;
@@ -406,6 +469,7 @@ export function providerEquivalent(key, live, want, { allowKeyRef = false } = {}
   if (live.name !== want.name) return false;
   if (live.baseUrl !== want.baseUrl) return false;
   if ((live.protocol ?? "openai") !== want.protocol) return false;
+  if (want.userSaved === true && live.userSaved !== true) return false;
 
   const livePolicy = live.endpointNetworkPolicy ?? null;
   const wantPolicy = want.endpointNetworkPolicy ?? null;
@@ -419,11 +483,13 @@ export function providerEquivalent(key, live, want, { allowKeyRef = false } = {}
   const hasMigratedKeyRef = allowKeyRef && live.keyRef === key && !live.apiKey && !live.apiKeyEnv;
   if (!hasInlineKey && !hasMigratedKeyRef) return false;
 
+  const liveCaps = live.capabilities && typeof live.capabilities === "object" ? live.capabilities : {};
   if (want.capabilities) {
-    const liveCaps = live.capabilities && typeof live.capabilities === "object" ? live.capabilities : {};
     for (const [ck, cv] of Object.entries(want.capabilities)) {
       if (canonicalJSON(liveCaps[ck]) !== canonicalJSON(cv)) return false;
     }
+  } else if (liveCaps.effortFormat !== undefined || liveCaps.reasoningSplit !== undefined) {
+    return false;
   }
 
   return modelsEquivalent(live.models, want.models);

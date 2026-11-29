@@ -10,6 +10,7 @@ import {
   endpointNetworkPolicyFor,
   isManagedChannelKey,
   perMillion,
+  providerEquivalent,
   reasoningCapabilities,
 } from "./schema.mjs";
 import { _internal, agent, connect, CONTROL_DIR, CONTROL_FILE } from "./tianshu.agent.js";
@@ -382,4 +383,61 @@ test("_internal.positiveInt handles edge cases cleanly", () => {
   assert.equal(_internal.positiveInt(0), undefined);
   assert.equal(_internal.positiveInt(-1), undefined);
   assert.equal(_internal.positiveInt(1.5), undefined);
+});
+
+test("channelKeyFor isolates pure non-ASCII prefixes with deterministic ASCII hash slugs", () => {
+  const k1 = channelKeyFor("主力/model-1");
+  const k2 = channelKeyFor("备用/model-2");
+  assert.match(k1, /^ch-[0-9a-f]{8}-magpie$/);
+  assert.match(k2, /^ch-[0-9a-f]{8}-magpie$/);
+  assert.notEqual(k1, k2);
+  assert.equal(channelKeyFor("主力/model-9"), k1);
+  assert.equal(isManagedChannelKey(k1), true);
+  assert.equal(isManagedChannelKey(k2), true);
+  // Punctuation or whitespace-only prefixes still fall back to auto-magpie.
+  assert.equal(channelKeyFor("---/model-1"), AUTO_CHANNEL);
+  assert.equal(channelKeyFor("   /model-1"), AUTO_CHANNEL);
+});
+
+test("providerEquivalent checks userSaved and stale managed capabilities without rejecting Tianshu defaults", () => {
+  const want = {
+    name: "provider-a-magpie",
+    baseUrl: "http://127.0.0.1:4321/v1",
+    endpointNetworkPolicy: { origin: "http://127.0.0.1:4321", allowPrivateNetwork: true },
+    protocol: "openai",
+    apiKey: "sk-test",
+    models: [{ id: "provider-a/m1" }],
+    userSaved: true,
+  };
+  const baseLive = {
+    name: "provider-a-magpie",
+    baseUrl: "http://127.0.0.1:4321/v1",
+    endpointNetworkPolicy: { origin: "http://127.0.0.1:4321", allowPrivateNetwork: true },
+    protocol: "openai",
+    keyRef: "provider-a-magpie",
+    models: [{ id: "provider-a/m1", contextWindow: 524288, maxTokens: 65536 }],
+    userSaved: true,
+  };
+
+  assert.equal(providerEquivalent("provider-a-magpie", baseLive, want, { allowKeyRef: true }), true);
+  assert.equal(
+    providerEquivalent("provider-a-magpie", { ...baseLive, userSaved: false }, want, { allowKeyRef: true }),
+    false,
+  );
+  assert.equal(
+    providerEquivalent(
+      "provider-a-magpie",
+      { ...baseLive, capabilities: { effortFormat: "reasoning_effort", reasoningSplit: true } },
+      want,
+      { allowKeyRef: true },
+    ),
+    false,
+  );
+  // Unrelated Tianshu 4.1.54 default capability keys must NOT trigger a rewrite loop.
+  assert.equal(
+    providerEquivalent("provider-a-magpie", { ...baseLive, capabilities: { thinkingBlock: true } }, want, {
+      allowKeyRef: true,
+    }),
+    true,
+  );
 });

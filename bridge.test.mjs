@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
-import { inspectBridge, pathsFor, restoreBridge, syncBridge } from "./bridge.mjs";
+import { inspectBridge, pathsFor, restoreBridge, startBridge, syncBridge } from "./bridge.mjs";
+import { detectConflictingPlugins, formatDoctorReport, runDoctor } from "./doctor.mjs";
 import TianshuBridgePlugin from "./index.mjs";
 import * as indexModule from "./index.mjs";
 import {
+  decodeWindowsOutput,
   defaultRivetHome,
   discoverTargets,
   isProgramFilesPath,
@@ -590,6 +593,616 @@ test("waits briefly and succeeds when another live process releases bridge.lock"
     const res = syncBridge(p, { env: { MAGPIE_TIANSHU_HOMES: rivetHome } });
     assert.equal(res.state, "disconnected");
     await new Promise((resolve) => child.once("exit", resolve));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("targets.mjs strips Windows env quotes before truthiness checks and decodes GBK Chinese registry output", () => {
+  const quotedHomes = discoverTargets({
+    platform: "win32",
+    home: "C:\\Users\\Alice",
+    env: { MAGPIE_TIANSHU_HOMES: '"C:\\My Apps\\RivetA";"D:\\My Apps\\RivetB"' },
+    exists: () => false,
+    hasCliBin: () => false,
+  });
+  assert.deepEqual(
+    quotedHomes.targets.map((t) => t.configPath),
+    ["C:\\My Apps\\RivetA\\config.json", "D:\\My Apps\\RivetB\\config.json"],
+  );
+
+  // Empty quoted override must NOT hijack exclusive override branch; empty RIVET_CONFIG_PATH falls through to RIVET_HOME.
+  const emptyQuoted = discoverTargets({
+    platform: "win32",
+    home: "C:\\Users\\Alice",
+    env: {
+      MAGPIE_TIANSHU_CONFIG: '""',
+      RIVET_CONFIG_PATH: '""',
+      RIVET_HOME: '"D:\\Custom Rivet"',
+    },
+    exists: () => false,
+    queryWindowsInstallDirs: () => [],
+    hasCliBin: () => false,
+  });
+  assert.deepEqual(
+    emptyQuoted.targets.map((t) => [t.source, t.configPath]),
+    [["RIVET_HOME", "D:\\Custom Rivet\\config.json"]],
+  );
+
+  // GB18030/CP936 bytes for "天枢" (0xCC 0xEC 0xCA 0xE0) decode cleanly without replacement chars.
+  const gbkReg = Buffer.concat([
+    Buffer.from("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Tianshu\r\n    DisplayName    REG_SZ    ", "ascii"),
+    Buffer.from([0xcc, 0xec, 0xca, 0xe0]),
+    Buffer.from("\r\n    InstallLocation    REG_SZ    D:\\Tools\\Tianshu\r\n", "ascii"),
+  ]);
+  const decoded = decodeWindowsOutput(gbkReg);
+  assert.match(decoded, /天枢/);
+  assert.deepEqual(parseWindowsUninstallOutput(decoded), ["D:\\Tools\\Tianshu"]);
+});
+
+test("reaps orphaned *-magpie channels when state.json is missing and never resurrects them on disconnect", () => {
+  const tmp = makeTempDir();
+  try {
+    const stateDir = path.join(tmp, "state");
+    const rivetHome = path.join(tmp, "rivet");
+    writeJson(path.join(rivetHome, "config.json"), {
+      provider: {
+        default: "stale-sub-magpie",
+        providers: {
+          "custom-api": {
+            name: "custom-api",
+            baseUrl: "https://api.example.com/v1",
+            protocol: "openai",
+            models: [{ id: "custom-chat" }],
+            userSaved: true,
+          },
+          "stale-sub-magpie": {
+            name: "stale-sub-magpie",
+            baseUrl: "http://127.0.0.1:4321/v1",
+            protocol: "openai",
+            keyRef: "stale-sub-magpie",
+            models: [{ id: "stale-sub/old" }],
+            userSaved: true,
+          },
+          "provider-a-magpie": {
+            name: "provider-a-magpie",
+            baseUrl: "http://127.0.0.1:4321/v1",
+            protocol: "openai",
+            keyRef: "provider-a-magpie",
+            models: [{ id: "provider-a/old" }],
+            userSaved: true,
+          },
+        },
+      },
+      agent: { defaultModel: "stale-sub-magpie:stale-sub/old" },
+    });
+    writeJson(path.join(rivetHome, "provider-keys.json"), {
+      version: 1,
+      providers: {
+        "stale-sub-magpie": [{ id: "default", keyRef: "stale-sub-magpie", models: [{ id: "stale-sub/old" }] }],
+        "provider-a-magpie": [{ id: "default", keyRef: "provider-a-magpie", models: [{ id: "provider-a/old" }] }],
+      },
+    });
+
+    const p = pathsFor({ stateDir });
+    const discoverOpts = { env: { MAGPIE_TIANSHU_HOMES: rivetHome } };
+    writeJson(p.control, {
+      ...connect({
+        gateway,
+        model: { id: "provider-a/fresh" },
+        models: [{ id: "provider-a/fresh" }],
+      }),
+      model: "provider-a/fresh",
+    });
+
+    syncBridge(p, discoverOpts);
+    const cfgOn = readJson(path.join(rivetHome, "config.json"));
+    const pkOn = readJson(path.join(rivetHome, "provider-keys.json"));
+    assert.equal("stale-sub-magpie" in cfgOn.provider.providers, false, "orphaned channel must be reaped");
+    assert.equal("stale-sub-magpie" in pkOn.providers, false, "orphaned provider-keys entry must be reaped");
+    assert.equal(cfgOn.provider.default, "provider-a-magpie");
+    assert.equal(cfgOn.agent.defaultModel, "provider-a-magpie:provider-a/fresh");
+
+    // Disconnect: orphaned managed channels & managed defaults must NOT be resurrected!
+    writeJson(p.control, {});
+    syncBridge(p, discoverOpts);
+    const cfgOff = readJson(path.join(rivetHome, "config.json"));
+    const pkOff = readJson(path.join(rivetHome, "provider-keys.json"));
+    assert.equal("provider-a-magpie" in cfgOff.provider.providers, false);
+    assert.equal("stale-sub-magpie" in cfgOff.provider.providers, false);
+    assert.equal("provider-a-magpie" in pkOff.providers, false);
+    assert.equal("default" in cfgOff.provider, false);
+    assert.equal("defaultModel" in (cfgOff.agent ?? {}), false);
+    assert.equal("custom-api" in cfgOff.provider.providers, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("self-heals empty or disabled provider-keys entries, userSaved drift, and cleared defaults", () => {
+  const tmp = makeTempDir();
+  try {
+    const stateDir = path.join(tmp, "state");
+    const rivetHome = path.join(tmp, "rivet");
+    fs.mkdirSync(rivetHome, { recursive: true });
+    const p = pathsFor({ stateDir });
+    const discoverOpts = { env: { MAGPIE_TIANSHU_HOMES: rivetHome } };
+
+    writeJson(p.control, {
+      ...connect({
+        gateway,
+        model: { id: "provider-a/m1" },
+        models: [{ id: "provider-a/m1" }],
+      }),
+      model: "provider-a/m1",
+    });
+    syncBridge(p, discoverOpts);
+    simulateTianshu4154LoadConfig(rivetHome);
+    assert.equal(syncBridge(p, discoverOpts).targets[0].status, "up_to_date");
+
+    // 1. Empty provider-keys array []
+    const pk1 = readJson(path.join(rivetHome, "provider-keys.json"));
+    pk1.providers["provider-a-magpie"] = [];
+    writeJson(path.join(rivetHome, "provider-keys.json"), pk1);
+    assert.equal(syncBridge(p, discoverOpts).targets[0].status, "synced");
+    assert.equal("provider-a-magpie" in readJson(path.join(rivetHome, "provider-keys.json")).providers, false);
+
+    // 2. Disabled provider-keys entry (enabled: false)
+    simulateTianshu4154LoadConfig(rivetHome);
+    const pk2 = readJson(path.join(rivetHome, "provider-keys.json"));
+    pk2.providers["provider-a-magpie"][0].enabled = false;
+    writeJson(path.join(rivetHome, "provider-keys.json"), pk2);
+    assert.equal(syncBridge(p, discoverOpts).targets[0].status, "synced");
+
+    // 3. userSaved flipped to false
+    simulateTianshu4154LoadConfig(rivetHome);
+    const cfg3 = readJson(path.join(rivetHome, "config.json"));
+    cfg3.provider.providers["provider-a-magpie"].userSaved = false;
+    writeJson(path.join(rivetHome, "config.json"), cfg3);
+    assert.equal(syncBridge(p, discoverOpts).targets[0].status, "synced");
+    assert.equal(readJson(path.join(rivetHome, "config.json")).provider.providers["provider-a-magpie"].userSaved, true);
+
+    // 4. Cleared provider.default and agent.defaultModel
+    simulateTianshu4154LoadConfig(rivetHome);
+    const cfg4 = readJson(path.join(rivetHome, "config.json"));
+    cfg4.provider.default = "";
+    cfg4.agent.defaultModel = "";
+    writeJson(path.join(rivetHome, "config.json"), cfg4);
+    assert.equal(syncBridge(p, discoverOpts).targets[0].status, "synced");
+    const healed = readJson(path.join(rivetHome, "config.json"));
+    assert.equal(healed.provider.default, "provider-a-magpie");
+    assert.equal(healed.agent.defaultModel, "provider-a-magpie:provider-a/m1");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("restoreBridge reports controlStillConnected and disconnect option clears active connection.json", () => {
+  const tmp = makeTempDir();
+  try {
+    const stateDir = path.join(tmp, "state");
+    const rivetHome = path.join(tmp, "rivet");
+    fs.mkdirSync(rivetHome, { recursive: true });
+    const p = pathsFor({ stateDir });
+    const discoverOpts = { env: { MAGPIE_TIANSHU_HOMES: rivetHome } };
+
+    writeJson(p.control, {
+      ...connect({ gateway, model: { id: "provider-a/m1" }, models: [{ id: "provider-a/m1" }] }),
+      model: "provider-a/m1",
+    });
+    syncBridge(p, discoverOpts);
+
+    // Default restore leaves connection.json untouched and flags controlStillConnected.
+    const r1 = restoreBridge(p, discoverOpts);
+    assert.equal(r1.state, "disconnected");
+    assert.equal(r1.controlStillConnected, true);
+    assert.equal(readJson(p.control).model, "provider-a/m1");
+
+    // Calling restore({ disconnect: true }) even when state.json is already gone still clears connection.json.
+    const r2 = restoreBridge(p, discoverOpts, { disconnect: true });
+    assert.equal(r2.state, "disconnected");
+    assert.equal(r2.controlDisconnected, true);
+    assert.equal(r2.controlStillConnected, false);
+    assert.deepEqual(readJson(p.control), {});
+
+    // Subsequent syncBridge stays disconnected (no re-injection).
+    const post = syncBridge(p, discoverOpts);
+    assert.equal(post.state, "disconnected");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("startBridge tolerates 2 transient LOCKED ticks before calling onError and recovers when released", async () => {
+  const tmp = makeTempDir();
+  let stop = null;
+  try {
+    const stateDir = path.join(tmp, "state");
+    const rivetHome = path.join(tmp, "rivet");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(rivetHome, { recursive: true });
+    const p = pathsFor({ stateDir });
+    writeJson(p.lock, { pid: process.pid, token: "held-for-test" });
+
+    const errors = [];
+    stop = startBridge(p, {
+      interval: 45,
+      discoverOpts: { env: { MAGPIE_TIANSHU_HOMES: rivetHome } },
+      onError: (err) => errors.push(err?.code),
+    });
+    // Tick 1 happened synchronously inside startBridge -> suppressed (< 3).
+    assert.deepEqual(errors, []);
+
+    // Wait for >= 3 ticks to fire -> onError should be called once with LOCKED.
+    const deadline = Date.now() + 1000;
+    while (errors.length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.deepEqual(errors, ["LOCKED"]);
+
+    // Release lock -> bridge should converge cleanly without further errors.
+    fs.unlinkSync(p.lock);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(fs.existsSync(p.status), true);
+    assert.deepEqual(errors, ["LOCKED"]);
+  } finally {
+    stop?.();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("bridge switches cleanly between split and single channel modes via MAGPIE_TIANSHU_CHANNEL_MODE", () => {
+  const tmp = makeTempDir();
+  try {
+    const stateDir = path.join(tmp, "state");
+    const rivetHome = path.join(tmp, "rivet");
+    fs.mkdirSync(rivetHome, { recursive: true });
+    const p = pathsFor({ stateDir });
+
+    writeJson(p.control, {
+      ...connect({
+        gateway,
+        model: { id: "provider-a/m1" },
+        models: [{ id: "provider-a/m1" }, { id: "provider-b/m2" }],
+      }),
+      model: "provider-a/m1",
+    });
+
+    // Sync in default split mode -> two channels
+    const splitRes = syncBridge(p, { env: { MAGPIE_TIANSHU_HOMES: rivetHome } });
+    assert.deepEqual(splitRes.channels, ["provider-a-magpie", "provider-b-magpie"]);
+
+    // Switch to single mode -> consolidates into auto-magpie and reaps split channels cleanly!
+    const singleRes = syncBridge(p, {
+      env: { MAGPIE_TIANSHU_HOMES: rivetHome, MAGPIE_TIANSHU_CHANNEL_MODE: "single" },
+    });
+    assert.deepEqual(singleRes.channels, ["auto-magpie"]);
+    const cfg = readJson(path.join(rivetHome, "config.json"));
+    assert.equal("provider-a-magpie" in cfg.provider.providers, false);
+    assert.equal("provider-b-magpie" in cfg.provider.providers, false);
+    assert.equal(cfg.provider.default, "auto-magpie");
+    assert.equal(cfg.agent.defaultModel, "auto-magpie:provider-a/m1");
+    assert.deepEqual(
+      cfg.provider.providers["auto-magpie"].models.map((m) => m.id),
+      ["provider-a/m1", "provider-b/m2"],
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("runDoctor diagnoses healthy targets, drift, conflicting plugins, and never leaks gateway keys", async () => {
+  const tmp = makeTempDir();
+  try {
+    const stateDir = path.join(tmp, "state");
+    const rivetHome = path.join(tmp, "rivet");
+    const pluginsFile = path.join(tmp, "magpie-plugins.json");
+    fs.mkdirSync(rivetHome, { recursive: true });
+    writeJson(pluginsFile, {
+      plugins: [
+        { spec: "magpie-agent-tianshu-harness@latest" },
+        { spec: "magpie-agent-tianshu@4.1.5", off: true },
+      ],
+    });
+
+    const p = pathsFor({ stateDir });
+    const discoverOpts = { env: { MAGPIE_TIANSHU_HOMES: rivetHome } };
+    writeJson(p.control, {
+      ...connect({ gateway, model: { id: "provider-a/m1" }, models: [{ id: "provider-a/m1" }] }),
+      model: "provider-a/m1",
+    });
+    syncBridge(p, discoverOpts);
+    simulateTianshu4154LoadConfig(rivetHome);
+
+    // 1. Healthy state
+    const healthy = await runDoctor(p, {
+      discoverOpts,
+      magpiePluginsFile: pluginsFile,
+      probeFn: async () => ({ reachable: true, host: "127.0.0.1", port: 4321, latencyMs: 3 }),
+    });
+    assert.equal(healthy.ok, true);
+    assert.equal(healthy.summary.fail, 0);
+    assert.equal(healthy.summary.warn, 0);
+    const rendered = formatDoctorReport(healthy);
+    assert.match(rendered, /\[OK\]/);
+    assert.equal(JSON.stringify(healthy).includes("sk-magpie-secret"), false, "doctor JSON must never leak secrets");
+    assert.equal(rendered.includes("sk-magpie-secret"), false, "doctor text must never leak secrets");
+
+    // 2. Drift in provider-keys.json + conflicting enabled plugin
+    const pk = readJson(path.join(rivetHome, "provider-keys.json"));
+    pk.providers["provider-a-magpie"] = [];
+    writeJson(path.join(rivetHome, "provider-keys.json"), pk);
+    writeJson(pluginsFile, {
+      plugins: [
+        { spec: "magpie-agent-tianshu-harness@latest" },
+        { spec: "magpie-agent-tianshu@4.1.5" },
+      ],
+    });
+
+    const conflict = detectConflictingPlugins({ magpiePluginsFile: pluginsFile });
+    assert.equal(conflict.enabledMatches.length, 2);
+
+    const unhealthy = await runDoctor(p, {
+      discoverOpts,
+      magpiePluginsFile: pluginsFile,
+      network: false,
+    });
+    assert.equal(unhealthy.ok, false);
+    assert.equal(unhealthy.summary.fail, 1);
+    assert.equal(unhealthy.summary.warn, 1);
+    assert.ok(unhealthy.targets[0].drifts.includes("empty_provider_keys:provider-a-magpie"));
+    assert.equal(
+      unhealthy.checks.find((c) => c.id === "plugin_conflicts")?.status,
+      "fail",
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("reaps externally injected orphaned *-magpie channel even when state.json already exists (no rewrite loop)", () => {
+  const tmp = makeTempDir();
+  try {
+    const stateDir = path.join(tmp, "state");
+    const rivetHome = path.join(tmp, "rivet");
+    fs.mkdirSync(rivetHome, { recursive: true });
+    const p = pathsFor({ stateDir });
+    const discoverOpts = { env: { MAGPIE_TIANSHU_HOMES: rivetHome } };
+
+    writeJson(p.control, {
+      ...connect({ gateway, model: { id: "provider-a/m1" }, models: [{ id: "provider-a/m1" }] }),
+      model: "provider-a/m1",
+    });
+    syncBridge(p, discoverOpts);
+    simulateTianshu4154LoadConfig(rivetHome);
+    assert.equal(syncBridge(p, discoverOpts).targets[0].status, "up_to_date");
+
+    // Inject an untracked orphaned *-magpie channel while state.json already exists.
+    const cfg = readJson(path.join(rivetHome, "config.json"));
+    cfg.provider.providers["rogue-sub-magpie"] = {
+      name: "rogue-sub-magpie",
+      baseUrl: "http://127.0.0.1:4321/v1",
+      protocol: "openai",
+      models: [{ id: "rogue-sub/old" }],
+      userSaved: true,
+    };
+    writeJson(path.join(rivetHome, "config.json"), cfg);
+    const pk = readJson(path.join(rivetHome, "provider-keys.json"));
+    pk.providers["rogue-sub-magpie"] = [{ id: "default", keyRef: "rogue-sub-magpie", models: [{ id: "rogue-sub/old" }] }];
+    writeJson(path.join(rivetHome, "provider-keys.json"), pk);
+
+    const healed = syncBridge(p, discoverOpts);
+    assert.equal(healed.targets[0].status, "synced");
+    assert.equal("rogue-sub-magpie" in readJson(path.join(rivetHome, "config.json")).provider.providers, false);
+    assert.equal("rogue-sub-magpie" in readJson(path.join(rivetHome, "provider-keys.json")).providers, false);
+
+    // Must converge on the very next pass (zero rewrite loop).
+    simulateTianshu4154LoadConfig(rivetHome);
+    assert.equal(syncBridge(p, discoverOpts).targets[0].status, "up_to_date");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("restoreBridge({ disconnect: true }) clears corrupt/incomplete connection.json even without state.json", () => {
+  const tmp = makeTempDir();
+  try {
+    const stateDir = path.join(tmp, "state");
+    const rivetHome = path.join(tmp, "rivet");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(rivetHome, { recursive: true });
+    const p = pathsFor({ stateDir });
+    const discoverOpts = { env: { MAGPIE_TIANSHU_HOMES: rivetHome } };
+
+    // Half-written / corrupt connection.json with no state.json present.
+    fs.writeFileSync(p.control, '{"baseURL": "http://127.0.0.1:4321/v1"', "utf8");
+    const res = restoreBridge(p, discoverOpts, { disconnect: true });
+    assert.equal(res.state, "disconnected");
+    assert.equal(res.controlDisconnected, true);
+    assert.equal(res.controlStillConnected, false);
+    assert.deepEqual(readJson(p.control), {});
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("detectConflictingPlugins catches Windows local paths, spaces, TianshuHarness, and CJK names without false positives", () => {
+  const tmp = makeTempDir();
+  try {
+    const pluginsFile = path.join(tmp, "plugins.json");
+    writeJson(pluginsFile, {
+      plugins: [
+        { spec: "magpie-agent-tianshu-harness@latest" },
+        { spec: "C:\\dev\\天枢插件\\tianshu - magpie" },
+        { spec: "C:\\plugins\\TianshuHarness" },
+        { spec: "C:\\plugins\\TianshuPlugin" },
+        { spec: "my-drivetime-plugin@1.0.0" },
+        { spec: "@magpie-community/agent-opencodereview@latest" },
+      ],
+    });
+    const res = detectConflictingPlugins({ magpiePluginsFile: pluginsFile });
+    assert.deepEqual(res.enabledMatches, [
+      "magpie-agent-tianshu-harness@latest",
+      "C:\\dev\\天枢插件\\tianshu - magpie",
+      "C:\\plugins\\TianshuHarness",
+      "C:\\plugins\\TianshuPlugin",
+    ]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("cli.mjs rejects unknown flags with non-zero exit code", () => {
+  const repoDir = path.dirname(fileURLToPath(import.meta.url));
+  assert.throws(
+    () =>
+      execFileSync(process.execPath, ["cli.mjs", "restore", "--disconect"], {
+        cwd: repoDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }),
+    (err) => err.status === 1 && /Unknown option\(s\) for restore: --disconect/.test(err.stderr),
+  );
+  assert.throws(
+    () =>
+      execFileSync(process.execPath, ["cli.mjs", "doctor", "--no-net"], {
+        cwd: repoDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }),
+    (err) => err.status === 1 && /Unknown option\(s\) for doctor: --no-net/.test(err.stderr),
+  );
+});
+
+test("empty catalog with pre-existing empty agent.defaultModel converges without rewrite loop", () => {
+  const tmp = makeTempDir();
+  try {
+    const stateDir = path.join(tmp, "state");
+    const rivetHome = path.join(tmp, "rivet");
+    writeJson(path.join(rivetHome, "config.json"), {
+      provider: { default: "custom-api", providers: {} },
+      agent: { defaultModel: "" },
+    });
+    const p = pathsFor({ stateDir });
+    const discoverOpts = { env: { MAGPIE_TIANSHU_HOMES: rivetHome } };
+    writeJson(p.control, connect({ gateway, models: [] }));
+
+    syncBridge(p, discoverOpts);
+    const cfg1 = readJson(path.join(rivetHome, "config.json"));
+    assert.equal("defaultModel" in cfg1.agent, false, "broken empty defaultModel should be deleted, not restored");
+
+    simulateTianshu4154LoadConfig(rivetHome);
+    const second = syncBridge(p, discoverOpts);
+    assert.equal(second.targets[0].status, "up_to_date", "must converge with zero rewrite loop");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("restoreBridge reaps orphaned *-magpie channels across discovered targets even without state.json", () => {
+  const tmp = makeTempDir();
+  try {
+    const stateDir = path.join(tmp, "state");
+    const rivetHome = path.join(tmp, "rivet");
+    fs.mkdirSync(stateDir, { recursive: true });
+    writeJson(path.join(rivetHome, "config.json"), {
+      provider: {
+        default: "orphan-magpie",
+        providers: {
+          "custom-api": { name: "custom-api", baseUrl: "https://api.example.com/v1", protocol: "openai", models: [] },
+          "orphan-magpie": { name: "orphan-magpie", baseUrl: "http://127.0.0.1:4321/v1", protocol: "openai", models: [] },
+        },
+      },
+      agent: { defaultModel: "orphan-magpie:orphan/m1" },
+    });
+    writeJson(path.join(rivetHome, "provider-keys.json"), {
+      version: 1,
+      providers: {
+        "orphan-magpie": [{ id: "default", keyRef: "orphan-magpie", models: [{ id: "orphan/m1" }] }],
+      },
+    });
+    const p = pathsFor({ stateDir });
+    const discoverOpts = { env: { MAGPIE_TIANSHU_HOMES: rivetHome } };
+    const res = restoreBridge(p, discoverOpts, { disconnect: true });
+    assert.equal(res.state, "disconnected");
+    assert.equal(res.restored.length, 1);
+    assert.deepEqual(res.restored[0].reaped, ["orphan-magpie"]);
+
+    const cfgAfter = readJson(path.join(rivetHome, "config.json"));
+    const pkAfter = readJson(path.join(rivetHome, "provider-keys.json"));
+    assert.equal("orphan-magpie" in cfgAfter.provider.providers, false);
+    assert.equal("orphan-magpie" in pkAfter.providers, false);
+    assert.equal("default" in cfgAfter.provider, false);
+    assert.equal("defaultModel" in cfgAfter.agent, false);
+    assert.equal("custom-api" in cfgAfter.provider.providers, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("runDoctor flags corrupt state.json, disconnected orphaned channels, and disambiguates multi-home target IDs", async () => {
+  const tmp = makeTempDir();
+  try {
+    const stateDir = path.join(tmp, "state");
+    const homeA = path.join(tmp, "rivetA");
+    const homeB = path.join(tmp, "rivetB");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(homeA, { recursive: true });
+    fs.mkdirSync(homeB, { recursive: true });
+    const p = pathsFor({ stateDir });
+    fs.writeFileSync(p.state, "{not-valid-json", "utf8");
+    writeJson(path.join(homeA, "config.json"), {
+      provider: {
+        providers: {
+          "orphan-magpie": { name: "orphan-magpie", baseUrl: "http://127.0.0.1:4321/v1", protocol: "openai", models: [] },
+        },
+      },
+    });
+    const report = await runDoctor(p, {
+      discoverOpts: { env: { MAGPIE_TIANSHU_HOMES: [homeA, homeB].join(path.delimiter) } },
+      network: false,
+      magpiePluginsFile: path.join(tmp, "absent-plugins.json"),
+    });
+    assert.equal(report.checks.some((c) => c.id === "state_file" && c.status === "warn"), true);
+    assert.equal(report.checks.some((c) => c.id === "target:MAGPIE_TIANSHU_HOMES#1" && c.status === "warn"), true);
+    assert.equal(report.checks.some((c) => c.id === "target:MAGPIE_TIANSHU_HOMES#2" && c.status === "ok"), true);
+    assert.ok(report.targets[0].drifts.includes("orphaned_channel:orphan-magpie"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("restoreBridge clears dangling managed default/defaultModel even when provider map entry was already removed, and doctor rejects non-object state.json", async () => {
+  const tmp = makeTempDir();
+  try {
+    const stateDir = path.join(tmp, "state");
+    const rivetHome = path.join(tmp, "rivet");
+    fs.mkdirSync(stateDir, { recursive: true });
+    writeJson(path.join(rivetHome, "config.json"), {
+      provider: { default: "gone-magpie", providers: {} },
+      agent: { defaultModel: "gone-magpie:gone/m1" },
+    });
+    const p = pathsFor({ stateDir });
+    const discoverOpts = { env: { MAGPIE_TIANSHU_HOMES: rivetHome } };
+
+    // Non-object JSON array in state.json should trigger doctor state_file warning with backup/remove hint.
+    fs.writeFileSync(p.state, "[]\n", "utf8");
+    const doc = await runDoctor(p, {
+      discoverOpts,
+      network: false,
+      magpiePluginsFile: path.join(tmp, "absent-plugins.json"),
+    });
+    const stateCheck = doc.checks.find((c) => c.id === "state_file");
+    assert.equal(stateCheck?.status, "warn");
+    assert.match(stateCheck?.hint ?? "", /remove/i);
+
+    // Remove bad state.json and verify restoreBridge cleans dangling managed defaults even with empty providers map.
+    fs.unlinkSync(p.state);
+    const res = restoreBridge(p, discoverOpts);
+    assert.equal(res.state, "disconnected");
+    const cfg = readJson(path.join(rivetHome, "config.json"));
+    assert.equal("default" in cfg.provider, false);
+    assert.equal("defaultModel" in cfg.agent, false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

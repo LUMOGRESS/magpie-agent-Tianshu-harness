@@ -9,7 +9,7 @@
 //   4. Desktop launcher.json:     rivetHome in app.tianshu.desktop/launcher.json
 //   5. Platform default:          %LOCALAPPDATA%\.rivet (Windows) / ~/.rivet (macOS & Linux)
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,9 +17,39 @@ import path from "node:path";
 const DESKTOP_IDENTIFIER = "app.tianshu.desktop";
 const REGISTRY_CACHE_TTL_MS = 300_000;
 const BIN_CACHE_TTL_MS = 30_000;
+const REG_UNINSTALL_HIVES = [
+  "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+  "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+  "HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+];
+const REG_SEARCH_TERMS = ["Tianshu", "天枢"];
 
 let registryCache = { at: 0, dirs: [] };
+let registryRefreshInFlight = null;
+let registryGeneration = 0;
 let binCache = { at: 0, found: false };
+
+/** Decodes Windows CLI output (UTF-8 when valid, falling back to GB18030/CP936). */
+export function decodeWindowsOutput(buf) {
+  if (typeof buf === "string") return buf;
+  if (!buf || buf.length === 0) return "";
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch {
+    try {
+      return new TextDecoder("gb18030").decode(buf);
+    } catch {
+      return Buffer.from(buf).toString("utf8");
+    }
+  }
+}
+
+function cleanEnvPath(raw, platform) {
+  if (typeof raw !== "string") return "";
+  let s = raw.trim();
+  if (platform === "win32") s = s.replace(/^"+|"+$/g, "").trim();
+  return s;
+}
 
 function pathModFor(platform) {
   return platform === "win32" ? path.win32 : path.posix;
@@ -29,7 +59,7 @@ function pathModFor(platform) {
 export function defaultRivetHome({ platform = process.platform, env = process.env, home = os.homedir() } = {}) {
   const p = pathModFor(platform);
   if (platform === "win32") {
-    const localAppData = env.LOCALAPPDATA || p.join(home, "AppData", "Local");
+    const localAppData = cleanEnvPath(env.LOCALAPPDATA, platform) || p.join(home, "AppData", "Local");
     return p.join(localAppData, ".rivet");
   }
   return p.join(home, ".rivet");
@@ -39,13 +69,13 @@ export function defaultRivetHome({ platform = process.platform, env = process.en
 export function launcherConfigPath({ platform = process.platform, env = process.env, home = os.homedir() } = {}) {
   const p = pathModFor(platform);
   if (platform === "win32") {
-    const appData = env.APPDATA || p.join(home, "AppData", "Roaming");
+    const appData = cleanEnvPath(env.APPDATA, platform) || p.join(home, "AppData", "Roaming");
     return p.join(appData, DESKTOP_IDENTIFIER, "launcher.json");
   }
   if (platform === "darwin") {
     return p.join(home, "Library", "Application Support", DESKTOP_IDENTIFIER, "launcher.json");
   }
-  const xdg = env.XDG_CONFIG_HOME || p.join(home, ".config");
+  const xdg = cleanEnvPath(env.XDG_CONFIG_HOME, platform) || p.join(home, ".config");
   return p.join(xdg, DESKTOP_IDENTIFIER, "launcher.json");
 }
 
@@ -95,42 +125,111 @@ export function parseWindowsUninstallOutput(stdout) {
   return [...new Set(dirs)];
 }
 
-function queryWindowsInstallDirsCached(now = Date.now()) {
-  if (process.platform !== "win32") return [];
-  if (now - registryCache.at < REGISTRY_CACHE_TTL_MS) return registryCache.dirs;
+function parseRegistrySubkeys(stdout) {
+  return [
+    ...new Set(
+      stdout
+        .split(/\r?\n/)
+        .filter((line) => /^HK(?:CU|LM|EY_)/i.test(line.trim()))
+        .map((l) => l.trim()),
+    ),
+  ];
+}
 
+function queryWindowsInstallDirsSync() {
+  const keys = new Set();
+  for (const hive of REG_UNINSTALL_HIVES) {
+    for (const term of REG_SEARCH_TERMS) {
+      try {
+        const buf = execFileSync("reg.exe", ["query", hive, "/s", "/f", term, "/d"], {
+          encoding: "buffer",
+          timeout: 1500,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+        for (const k of parseRegistrySubkeys(decodeWindowsOutput(buf))) keys.add(k);
+      } catch {
+        // reg.exe returns exit 1 when no match exists; safe to ignore.
+      }
+    }
+  }
   const found = [];
-  for (const hive of [
-    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
-    "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
-    "HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
-  ]) {
+  for (const key of keys) {
     try {
-      const stdout = execFileSync("reg.exe", ["query", hive, "/s", "/f", "Tianshu", "/d"], {
-        encoding: "utf8",
-        timeout: 1500,
+      const detailBuf = execFileSync("reg.exe", ["query", key], {
+        encoding: "buffer",
+        timeout: 1000,
         windowsHide: true,
         stdio: ["ignore", "pipe", "ignore"],
       });
-      const keys = [...new Set(stdout.split(/\r?\n/).filter((line) => /^HK(?:CU|LM|EY_)/i.test(line.trim())).map((l) => l.trim()))];
-      for (const key of keys) {
-        try {
-          const detail = execFileSync("reg.exe", ["query", key], {
-            encoding: "utf8",
-            timeout: 1000,
-            windowsHide: true,
-            stdio: ["ignore", "pipe", "ignore"],
-          });
-          found.push(...parseWindowsUninstallOutput(detail));
-        } catch {
-          // Ignore individual unreadable subkeys.
-        }
-      }
+      found.push(...parseWindowsUninstallOutput(decodeWindowsOutput(detailBuf)));
     } catch {
-      // reg.exe returns exit 1 when no match exists; safe to ignore.
+      // Ignore individual unreadable subkeys.
     }
   }
-  registryCache = { at: now, dirs: [...new Set(found)] };
+  return [...new Set(found)];
+}
+
+function execRegAsync(args, timeout) {
+  return new Promise((resolve) => {
+    try {
+      const child = execFile(
+        "reg.exe",
+        args,
+        { encoding: "buffer", timeout, windowsHide: true },
+        (err, stdout) => {
+          if (err || !stdout) resolve("");
+          else resolve(decodeWindowsOutput(stdout));
+        },
+      );
+      child.unref?.();
+    } catch {
+      resolve("");
+    }
+  });
+}
+
+function refreshWindowsInstallDirsAsync() {
+  if (registryRefreshInFlight) return registryRefreshInFlight;
+  const gen = registryGeneration;
+  registryRefreshInFlight = (async () => {
+    try {
+      const keys = new Set();
+      for (const hive of REG_UNINSTALL_HIVES) {
+        for (const term of REG_SEARCH_TERMS) {
+          const out = await execRegAsync(["query", hive, "/s", "/f", term, "/d"], 1500);
+          for (const k of parseRegistrySubkeys(out)) keys.add(k);
+        }
+      }
+      const found = [];
+      for (const key of keys) {
+        const detail = await execRegAsync(["query", key], 1000);
+        found.push(...parseWindowsUninstallOutput(detail));
+      }
+      if (gen === registryGeneration) {
+        registryCache = { at: Date.now(), dirs: [...new Set(found)] };
+      }
+    } catch {
+      // Ignore background registry refresh errors to keep shared host resilient.
+    } finally {
+      if (gen === registryGeneration) registryRefreshInFlight = null;
+    }
+  })();
+  return registryRefreshInFlight;
+}
+
+function queryWindowsInstallDirsCached(now = Date.now(), { nonBlocking = false } = {}) {
+  if (process.platform !== "win32") return [];
+  if (registryCache.at > 0 && now - registryCache.at < REGISTRY_CACHE_TTL_MS) {
+    return registryCache.dirs;
+  }
+  if (registryCache.at === 0 && !nonBlocking) {
+    registryCache = { at: now, dirs: queryWindowsInstallDirsSync() };
+    return registryCache.dirs;
+  }
+  // Stale-while-revalidate (or non-blocking cold start for shared Bun host):
+  // refresh asynchronously without blocking the event loop.
+  void refreshWindowsInstallDirsAsync();
   return registryCache.dirs;
 }
 
@@ -186,7 +285,12 @@ export function discoverTargets(opts = {}) {
   const home = opts.home ?? os.homedir();
   const exists = opts.exists ?? fs.existsSync;
   const readText = opts.readText ?? ((file) => fs.readFileSync(file, "utf8"));
-  const queryWindowsInstallDirs = opts.queryWindowsInstallDirs ?? (() => (platform === "win32" ? queryWindowsInstallDirsCached() : []));
+  const queryWindowsInstallDirs =
+    opts.queryWindowsInstallDirs ??
+    (() =>
+      platform === "win32"
+        ? queryWindowsInstallDirsCached(Date.now(), { nonBlocking: Boolean(opts.nonBlockingRegistry) })
+        : []);
   const hasCliBin = opts.hasCliBin ?? (() => hasTianshuCliOnPath({ platform, env, exists }));
   const p = pathModFor(platform);
 
@@ -221,29 +325,34 @@ export function discoverTargets(opts = {}) {
   };
 
   // 1. Explicit plugin overrides (highest priority, exclusive when provided).
-  const overrideConfig = env.MAGPIE_TIANSHU_CONFIG?.trim();
-  const overrideHomes = env.MAGPIE_TIANSHU_HOMES?.trim();
-  if (overrideConfig || overrideHomes) {
+  const overrideConfig = cleanEnvPath(env.MAGPIE_TIANSHU_CONFIG, platform);
+  const overrideHomesRaw = cleanEnvPath(env.MAGPIE_TIANSHU_HOMES, platform);
+  const overrideHomeList = overrideHomesRaw
+    ? overrideHomesRaw
+        .split(platform === "win32" ? ";" : ":")
+        .map((s) => cleanEnvPath(s, platform))
+        .filter(Boolean)
+    : [];
+  if (overrideConfig || overrideHomeList.length > 0) {
     if (overrideConfig) addConfig(overrideConfig, "MAGPIE_TIANSHU_CONFIG");
-    if (overrideHomes) {
-      const sep = platform === "win32" ? ";" : ":";
-      for (const dir of overrideHomes.split(sep).map((s) => s.trim()).filter(Boolean)) {
-        addHome(dir, "MAGPIE_TIANSHU_HOMES");
-      }
+    for (const dir of overrideHomeList) {
+      addHome(dir, "MAGPIE_TIANSHU_HOMES");
     }
     return { targets, detected: true };
   }
 
   // 2. Explicit Tianshu env overrides.
-  if (env.RIVET_CONFIG_PATH?.trim()) {
-    addConfig(env.RIVET_CONFIG_PATH.trim(), "RIVET_CONFIG_PATH");
-  } else if (env.RIVET_HOME?.trim()) {
-    addHome(env.RIVET_HOME.trim(), "RIVET_HOME");
+  const rivetConfigPath = cleanEnvPath(env.RIVET_CONFIG_PATH, platform);
+  const rivetHomeEnv = cleanEnvPath(env.RIVET_HOME, platform);
+  if (rivetConfigPath) {
+    addConfig(rivetConfigPath, "RIVET_CONFIG_PATH");
+  } else if (rivetHomeEnv) {
+    addHome(rivetHomeEnv, "RIVET_HOME");
   }
 
   // 3. Windows Desktop portable mode: <installDir>\TianshuData\.rivet
   if (platform === "win32") {
-    const localAppData = env.LOCALAPPDATA || p.join(home, "AppData", "Local");
+    const localAppData = cleanEnvPath(env.LOCALAPPDATA, platform) || p.join(home, "AppData", "Local");
     const candidateInstallDirs = [p.join(localAppData, "Tianshu")];
     for (const regDir of queryWindowsInstallDirs() ?? []) {
       if (typeof regDir === "string" && regDir.trim()) candidateInstallDirs.push(regDir.trim());
@@ -267,6 +376,22 @@ export function discoverTargets(opts = {}) {
     }
   } else if (platform === "darwin") {
     if (exists("/Applications/Tianshu.app") || exists(p.join(home, "Applications", "Tianshu.app"))) {
+      detected = true;
+    }
+  } else if (platform === "linux") {
+    const xdgData = cleanEnvPath(env.XDG_DATA_HOME, platform) || p.join(home, ".local", "share");
+    const linuxDesktopCandidates = [
+      "/opt/Tianshu/tianshu-desktop",
+      "/usr/bin/tianshu-desktop",
+      "/usr/local/bin/tianshu-desktop",
+      p.join(xdgData, "applications", "tianshu.desktop"),
+      p.join(xdgData, "applications", `${DESKTOP_IDENTIFIER}.desktop`),
+      "/usr/share/applications/tianshu.desktop",
+      `/usr/share/applications/${DESKTOP_IDENTIFIER}.desktop`,
+      p.join(xdgData, "flatpak", "app", DESKTOP_IDENTIFIER),
+      `/var/lib/flatpak/app/${DESKTOP_IDENTIFIER}`,
+    ];
+    if (linuxDesktopCandidates.some((candidate) => exists(candidate))) {
       detected = true;
     }
   }
@@ -299,6 +424,8 @@ export function discoverTargets(opts = {}) {
 }
 
 export function _resetCaches() {
+  registryGeneration += 1;
   registryCache = { at: 0, dirs: [] };
+  registryRefreshInFlight = null;
   binCache = { at: 0, found: false };
 }

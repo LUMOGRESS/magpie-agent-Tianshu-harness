@@ -1,6 +1,6 @@
 {
   "name": "magpie-agent-tianshu-harness",
-  "version": "2.5.1",
+  "version": "2.5.2",
   "description": "Bridge Tianshu (天枢 / rivet harness 4.1.54+) Desktop & CLI with Magpie — model picker, per-subscription channels, and lossless rollback",
   "type": "module",
   "main": "./index.mjs",
@@ -17,6 +17,7 @@
     "targets.mjs",
     "schema.mjs",
     "proc.mjs",
+    "doctor.mjs",
     "cli.mjs",
     "README.md",
     "LICENSE",
@@ -41,8 +42,8 @@
     "url": "git+https://github.com/LUMOGRESS/magpie-agent-Tianshu-harness.git"
   },
   "scripts": {
-    "test": "node --test tianshu.test.mjs bridge.test.mjs",
-    "check": "node --check tianshu.agent.js && node --check index.mjs && node --check bridge.mjs && node --check targets.mjs && node --check schema.mjs && node --check proc.mjs && node --check cli.mjs"
+    "test": "node --test tianshu.test.mjs bridge.test.mjs contract.test.mjs",
+    "check": "node --check tianshu.agent.js && node --check index.mjs && node --check bridge.mjs && node --check targets.mjs && node --check schema.mjs && node --check proc.mjs && node --check doctor.mjs && node --check cli.mjs"
   },
   "magpie": {
     "agent": "./tianshu.agent.js",
