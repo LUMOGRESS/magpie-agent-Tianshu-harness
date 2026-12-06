@@ -114,13 +114,11 @@ function readJsonSafe(file) {
   return { text: raw, data };
 }
 
-function unlinkWithRetry(file) {
+function retryWindowsFsOp(op) {
   for (let attempt = 0; attempt < 6; attempt++) {
     try {
-      fs.unlinkSync(file);
-      return;
+      return op();
     } catch (err) {
-      if (err?.code === "ENOENT") return;
       if (process.platform === "win32" && RETRY_CODES.has(err?.code) && attempt < 5) {
         sleepSync(15 * (attempt + 1));
         continue;
@@ -130,19 +128,18 @@ function unlinkWithRetry(file) {
   }
 }
 
-function renameAtomic(temp, dest) {
-  for (let attempt = 0; attempt < 6; attempt++) {
+function unlinkWithRetry(file) {
+  retryWindowsFsOp(() => {
     try {
-      fs.renameSync(temp, dest);
-      return;
+      fs.unlinkSync(file);
     } catch (err) {
-      if (process.platform === "win32" && RETRY_CODES.has(err?.code) && attempt < 5) {
-        sleepSync(15 * (attempt + 1));
-        continue;
-      }
-      throw err;
+      if (err?.code !== "ENOENT") throw err;
     }
-  }
+  });
+}
+
+function renameAtomic(temp, dest) {
+  retryWindowsFsOp(() => fs.renameSync(temp, dest));
 }
 
 function writeTextAtomic(file, text) {
@@ -426,7 +423,30 @@ function analyzeDefaultRefs(cfg, prevManaged, wantKeys, want) {
     }
   }
 
-  return { curDefaultProvider, defaultProviderBroken, curDefaultModel, defaultModelBroken };
+  return { defaultProviderBroken, curDefaultModel, defaultModelBroken };
+}
+
+/** Inspects one managed channel's `provider-keys.json` entry; returns drift codes (empty = healthy). */
+function inspectProviderKeysChannel(pkDoc, key, wantP) {
+  if (!pkDoc || !isPlainObject(pkDoc.providers) || !hasOwn(pkDoc.providers, key)) return [];
+  const pkEntries = pkDoc.providers[key];
+  if (!Array.isArray(pkEntries) || pkEntries.length === 0) return [`empty_provider_keys:${key}`];
+  const issues = [];
+  if (pkEntries.some((e) => isPlainObject(e) && e.enabled === false)) {
+    issues.push(`disabled_provider_key:${key}`);
+  }
+  const credsOk = pkEntries.every((entry) => {
+    if (!isPlainObject(entry)) return false;
+    const okKeyRef = entry.keyRef === key && !entry.apiKey && !entry.apiKeyEnv;
+    const okInline = entry.apiKey === wantP.apiKey && !entry.keyRef && !entry.apiKeyEnv;
+    return okKeyRef || okInline;
+  });
+  if (!credsOk) issues.push(`invalid_provider_key_creds:${key}`);
+  const poolModels = poolModelsFromKeysDoc(pkDoc, key);
+  if (poolModels !== null && !modelsEquivalent(poolModels, wantP.models)) {
+    issues.push(`stale_provider_keys_models:${key}`);
+  }
+  return issues;
 }
 
 /**
@@ -462,23 +482,7 @@ function isTargetConverged(cfg, pkDoc, targetState, want) {
     const wantP = want.providersByKey[key];
     const liveP = liveProviders[key];
     if (!providerEquivalent(key, liveP, wantP, { allowKeyRef: true })) return false;
-
-    if (pkDoc && isPlainObject(pkDoc.providers) && hasOwn(pkDoc.providers, key)) {
-      const pkEntries = pkDoc.providers[key];
-      if (!Array.isArray(pkEntries) || pkEntries.length === 0) return false;
-      const credsOk = pkEntries.every((entry) => {
-        if (!isPlainObject(entry)) return false;
-        if (entry.enabled === false) return false;
-        const okKeyRef = entry.keyRef === key && !entry.apiKey && !entry.apiKeyEnv;
-        const okInline = entry.apiKey === wantP.apiKey && !entry.keyRef && !entry.apiKeyEnv;
-        return okKeyRef || okInline;
-      });
-      if (!credsOk) return false;
-      const poolModels = poolModelsFromKeysDoc(pkDoc, key);
-      if (poolModels !== null && !modelsEquivalent(poolModels, wantP.models)) {
-        return false;
-      }
-    }
+    if (inspectProviderKeysChannel(pkDoc, key, wantP).length > 0) return false;
   }
 
   // Default provider / defaultModel must not be cleared or pointing to a removed managed target.
@@ -772,12 +776,68 @@ function writeStatusIfChanged(p, statusObj) {
   }
 }
 
+/** Extracts the nested `settings` plain object from a parsed control payload, if present. */
+export function extractControlSettings(control) {
+  return isPlainObject(control) && isPlainObject(control.settings) ? control.settings : null;
+}
+
+/** Merges `controlSettings.customHomes` into `discoverOpts` unless already explicitly specified. */
+export function resolveDiscoverOpts(discoverOpts = {}, controlSettings = null) {
+  if (discoverOpts.customHomes !== undefined) return discoverOpts;
+  const customHomes = typeof controlSettings?.customHomes === "string" ? controlSettings.customHomes.trim() : "";
+  return customHomes ? { ...discoverOpts, customHomes } : discoverOpts;
+}
+
+function readControlSettingsQuiet(p) {
+  try {
+    const raw = readJsonSafe(p.control)?.data ?? null;
+    return extractControlSettings(raw);
+  } catch {
+    return null;
+  }
+}
+
+function effectiveDiscoverOptsFor(p, discoverOpts = {}, controlSettings = undefined) {
+  if (discoverOpts.customHomes !== undefined) return discoverOpts;
+  const settings = controlSettings === undefined ? readControlSettingsQuiet(p) : controlSettings;
+  return resolveDiscoverOpts(discoverOpts, settings);
+}
+
+/**
+ * Computes the disconnected form of `connection.json` matching Magpie's
+ * `settingsKept` semantics: preserves a valid non-empty `settings` object
+ * while removing connection keys; resets corrupt or non-object JSON to `{}`.
+ */
+function buildDisconnectedControl(beforeText) {
+  if (beforeText === null) return { needsClear: false, after: null };
+  let parsed;
+  try {
+    parsed = JSON.parse(beforeText.replace(/^\uFEFF/, ""));
+  } catch {
+    return { needsClear: true, after: "{}\n" };
+  }
+  if (!isPlainObject(parsed)) {
+    return { needsClear: true, after: "{}\n" };
+  }
+  const hasSettings = isPlainObject(parsed.settings) && Object.keys(parsed.settings).length > 0;
+  const hasOtherKeys = Object.keys(parsed).some((k) => k !== "settings");
+  if (hasSettings) {
+    if (!hasOtherKeys) return { needsClear: false, after: beforeText };
+    return { needsClear: true, after: formatJson({ settings: parsed.settings }) };
+  }
+  if (beforeText.trim() === "{}") {
+    return { needsClear: false, after: beforeText };
+  }
+  return { needsClear: true, after: "{}\n" };
+}
+
 /**
  * Runs one full reconciliation pass between Magpie's control file and every
  * discovered Tianshu 4.1.54+ target root. Never writes secrets into status.json.
  */
 export function syncBridge(p = pathsFor(), discoverOpts = {}) {
-  const { targets, detected } = discoverTargets(discoverOpts);
+  const initialDiscoverOpts = effectiveDiscoverOptsFor(p, discoverOpts);
+  let { targets, detected } = discoverTargets(initialDiscoverOpts);
   const controlExists = fs.existsSync(p.control);
   const stateExists = fs.existsSync(p.state);
   const pendingExists = fs.existsSync(p.pending);
@@ -799,7 +859,11 @@ export function syncBridge(p = pathsFor(), discoverOpts = {}) {
 
     const state = readBridgeState(p);
     const controlRaw = readJsonSafe(p.control)?.data ?? null;
-    const want = buildTianshuDesired(controlRaw, { env: discoverOpts.env });
+    const lockedDiscoverOpts = effectiveDiscoverOptsFor(p, discoverOpts, extractControlSettings(controlRaw));
+    if (lockedDiscoverOpts.customHomes !== initialDiscoverOpts.customHomes) {
+      ({ targets, detected } = discoverTargets(lockedDiscoverOpts));
+    }
+    const want = buildTianshuDesired(controlRaw, { env: lockedDiscoverOpts.env });
 
     const targetSummaries = [];
     const nextTargetsState = {};
@@ -949,7 +1013,7 @@ function isControlActive(p, env) {
 function controlNeedsClear(p) {
   try {
     const raw = readTextSafe(p.control);
-    return raw !== null && raw.trim() !== "{}";
+    return buildDisconnectedControl(raw).needsClear;
   } catch {
     return fs.existsSync(p.control);
   }
@@ -1031,7 +1095,8 @@ export function restoreBridge(p = pathsFor(), discoverOpts = {}, { disconnect = 
   const pendingExists = fs.existsSync(p.pending);
   const controlActiveBefore = isControlActive(p, discoverOpts.env);
   const needsControlClear = disconnect && controlNeedsClear(p);
-  const { targets, detected } = discoverTargets(discoverOpts);
+  const resolvedDiscoverOpts = effectiveDiscoverOptsFor(p, discoverOpts);
+  let { targets, detected } = discoverTargets(resolvedDiscoverOpts);
   const hasOrphanedInDiscovered = targets.some((t) => {
     try {
       const cfg = readJsonSafe(t.configPath)?.data ?? null;
@@ -1052,6 +1117,10 @@ export function restoreBridge(p = pathsFor(), discoverOpts = {}, { disconnect = 
   const release = acquireLock(p.lock);
   try {
     recoverPending(p);
+    const lockedDiscoverOpts = effectiveDiscoverOptsFor(p, discoverOpts);
+    if (lockedDiscoverOpts.customHomes !== resolvedDiscoverOpts.customHomes) {
+      ({ targets, detected } = discoverTargets(lockedDiscoverOpts));
+    }
     const state = readBridgeState(p);
     const allChanges = [];
     const restored = [];
@@ -1062,8 +1131,9 @@ export function restoreBridge(p = pathsFor(), discoverOpts = {}, { disconnect = 
     let controlDisconnected = false;
     if (disconnect) {
       const beforeControl = readTextSafe(p.control);
-      if (beforeControl !== null && beforeControl.trim() !== "{}") {
-        allChanges.push({ file: p.control, before: beforeControl, after: "{}\n" });
+      const nextControl = buildDisconnectedControl(beforeControl);
+      if (nextControl.needsClear) {
+        allChanges.push({ file: p.control, before: beforeControl, after: nextControl.after });
         controlDisconnected = true;
       }
     }
@@ -1201,29 +1271,7 @@ export function diagnoseTarget(target, targetState, want) {
       if (!providerEquivalent(key, liveP, wantP, { allowKeyRef: true })) {
         drifts.push(`provider_mismatch:${key}`);
       }
-      if (pkDoc && isPlainObject(pkDoc.providers) && hasOwn(pkDoc.providers, key)) {
-        const pkEntries = pkDoc.providers[key];
-        if (!Array.isArray(pkEntries) || pkEntries.length === 0) {
-          drifts.push(`empty_provider_keys:${key}`);
-        } else {
-          if (pkEntries.some((e) => isPlainObject(e) && e.enabled === false)) {
-            drifts.push(`disabled_provider_key:${key}`);
-          }
-          const credsOk = pkEntries.every((entry) => {
-            if (!isPlainObject(entry)) return false;
-            const okKeyRef = entry.keyRef === key && !entry.apiKey && !entry.apiKeyEnv;
-            const okInline = entry.apiKey === wantP.apiKey && !entry.keyRef && !entry.apiKeyEnv;
-            return okKeyRef || okInline;
-          });
-          if (!credsOk) {
-            drifts.push(`invalid_provider_key_creds:${key}`);
-          }
-          const poolModels = poolModelsFromKeysDoc(pkDoc, key);
-          if (poolModels !== null && !modelsEquivalent(poolModels, wantP.models)) {
-            drifts.push(`stale_provider_keys_models:${key}`);
-          }
-        }
-      }
+      drifts.push(...inspectProviderKeysChannel(pkDoc, key, wantP));
     }
     const { defaultProviderBroken, curDefaultModel, defaultModelBroken } = analyzeDefaultRefs(
       cfg ?? {},
@@ -1258,13 +1306,14 @@ export function diagnoseTarget(target, targetState, want) {
 
 /** Read-only status snapshot without mutating any Tianshu files. */
 export function inspectBridge(p = pathsFor(), discoverOpts = {}) {
-  const { targets, detected } = discoverTargets(discoverOpts);
   let controlConnected = false;
   let selectedModel = null;
   let modelCount = 0;
   let controlError = null;
+  let controlSettings = null;
   try {
     const raw = readJsonSafe(p.control)?.data ?? null;
+    controlSettings = extractControlSettings(raw);
     const want = buildTianshuDesired(raw, { env: discoverOpts.env });
     if (want) {
       controlConnected = true;
@@ -1274,6 +1323,8 @@ export function inspectBridge(p = pathsFor(), discoverOpts = {}) {
   } catch (err) {
     controlError = err?.message ?? String(err);
   }
+  const resolvedDiscoverOpts = effectiveDiscoverOptsFor(p, discoverOpts, controlSettings);
+  const { targets, detected } = discoverTargets(resolvedDiscoverOpts);
 
   let tracked = {};
   try {
@@ -1361,14 +1412,43 @@ export function startBridge(
     }
   };
 
-  const computeStamp = () => {
-    const { targets, detected } = discoverTargets(effectiveDiscoverOpts);
-    const policy = resolveChannelPolicy(effectiveDiscoverOpts.env);
-    const files = [p.control, p.state, p.pending];
-    for (const t of targets) {
-      files.push(t.configPath, t.providerKeysPath);
+  let cachedControlStamp = null;
+  let cachedControlSettings = null;
+  const resetControlSettingsCache = () => {
+    cachedControlStamp = null;
+    cachedControlSettings = null;
+  };
+  const readCachedControlSettings = (controlStamp) => {
+    if (controlStamp === cachedControlStamp) return cachedControlSettings;
+    if (controlStamp === "-") {
+      cachedControlStamp = controlStamp;
+      cachedControlSettings = null;
+      return null;
     }
-    return `${detected ? "1" : "0"}|${policy.mode}:${policy.excludePrefixes.join(",")}|${targets.map((t) => t.key).join(",")}|${files.map(fileStamp).join("|")}`;
+    try {
+      const raw = readJsonSafe(p.control)?.data ?? null;
+      const settings = extractControlSettings(raw);
+      cachedControlStamp = controlStamp;
+      cachedControlSettings = settings;
+      return settings;
+    } catch {
+      // Never poison the cache on transient read errors or half-written JSON.
+      resetControlSettingsCache();
+      return null;
+    }
+  };
+
+  const computeStamp = () => {
+    const controlStamp = fileStamp(p.control);
+    const controlSettings = readCachedControlSettings(controlStamp);
+    const resolvedOpts = effectiveDiscoverOptsFor(p, effectiveDiscoverOpts, controlSettings);
+    const { targets, detected } = discoverTargets(resolvedOpts);
+    const policy = resolveChannelPolicy(resolvedOpts.env, controlSettings);
+    const otherFiles = [p.state, p.pending];
+    for (const t of targets) {
+      otherFiles.push(t.configPath, t.providerKeysPath);
+    }
+    return `${detected ? "1" : "0"}|${policy.mode}:${policy.excludePrefixes.join(",")}|${targets.map((t) => t.key).join(",")}|${controlStamp}|${otherFiles.map(fileStamp).join("|")}`;
   };
 
   const tick = () => {
@@ -1383,6 +1463,7 @@ export function startBridge(
       ensureWatcher();
     } catch (err) {
       previousStamp = "";
+      resetControlSettingsCache();
       if (TRANSIENT_BRIDGE_ERRORS.has(err?.code)) {
         consecutiveTransientErrors += 1;
         if (consecutiveTransientErrors < 3) return;

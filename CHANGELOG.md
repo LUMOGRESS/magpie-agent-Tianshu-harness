@@ -2,6 +2,16 @@
 
 All notable changes to `magpie-agent-tianshu-harness` will be documented in this file.
 
+## [2.5.3] - 2026-12-06
+
+### Added
+- **Native Magpie `agent.settings` support** (`tianshu.agent.js`, `schema.mjs`, `targets.mjs`, `bridge.mjs`, `doctor.mjs`): exposes bilingual GUI/CLI settings (`channel-mode`, `exclude-prefixes`, `custom-homes`) directly inside Magpie's Agents settings drawer (`>= 0.1.51xx`) with precedence **explicit env vars > Magpie GUI settings > defaults** and `~` home expansion for custom paths, while staying 100% backward-compatible with older Magpie versions.
+- **Magpie `agentplug.checkSettings()` contract tests** (`contract.test.mjs`) and end-to-end GUI setting precedence, live `startBridge()` switching, and `settingsKept` rollback regression tests (`tianshu.test.mjs`, `bridge.test.mjs`).
+
+### Changed
+- **Aligned `restore --disconnect` with Magpie `settingsKept`**: preserves valid user `settings` in `connection.json` when clearing active connection fields (empty/invalid `settings` or corrupt JSON resets to `{}`), and re-validates `customHomes` targets under `bridge.lock` to prevent TOCTOU drift.
+- **Codebase & documentation cleanup**: removed dead `_resetCaches`/`registryGeneration` code, tightened unused internal exports, deduplicated `provider-keys.json` inspection and Windows retry helpers, cached `connection.json` settings by stat fingerprint in `startBridge()` (with error-safe cache invalidation) to eliminate idle polling disk reads, removed obsolete `docs/ROADMAP.md`, and trimmed legacy 1.x keywords from `package.json`.
+
 ## [2.5.2] - 2026-11-29
 
 ### Added

@@ -1,6 +1,6 @@
 {
   "name": "magpie-agent-tianshu-harness",
-  "version": "2.5.2",
+  "version": "2.5.3",
   "description": "Bridge Tianshu (天枢 / rivet harness 4.1.54+) Desktop & CLI with Magpie — model picker, per-subscription channels, and lossless rollback",
   "type": "module",
   "main": "./index.mjs",
@@ -31,10 +31,7 @@
     "天枢",
     "rivet",
     "llm-gateway",
-    "opencode",
-    "opencode-plugin",
-    "plugin",
-    "provider"
+    "plugin"
   ],
   "license": "MIT",
   "repository": {

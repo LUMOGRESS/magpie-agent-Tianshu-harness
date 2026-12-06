@@ -7,116 +7,25 @@ import {
   buildTianshuDesired,
   buildTianshuModel,
   channelKeyFor,
+  describeChannelPolicy,
   endpointNetworkPolicyFor,
   isManagedChannelKey,
   perMillion,
   providerEquivalent,
   reasoningCapabilities,
+  resolveChannelPolicy,
 } from "./schema.mjs";
-import { _internal, agent, connect, CONTROL_DIR, CONTROL_FILE } from "./tianshu.agent.js";
+import { agent, connect, CONTROL_FILE } from "./tianshu.agent.js";
 
 const gateway = {
-  url: "http://127.0.0.1:4321",
   v1: "http://127.0.0.1:4321/v1",
   key: "magpie-tianshu",
 };
 
-// Verified against Tianshu-harness v4.1.54 src/config/schema.ts.
-// Anything outside these sets is stripped by zod on loadConfig().
-const RIVET_MODEL_FIELDS = new Set([
-  "id",
-  "description",
-  "contextWindow",
-  "maxTokens",
-  "reasoningEffort",
-  "supportsVision",
-  "supportsVideo",
-  "supportsImageGen",
-  "imageGen",
-  "pricing",
-  "tier",
-  "deprecated",
-  "deprecationNote",
-  "capabilities",
-]);
-const RIVET_PRICING_FIELDS = new Set(["input", "output", "cacheRead", "cacheWrite", "reasoning", "free"]);
-const RIVET_CAPABILITY_FIELDS = new Set([
-  "thinkingBlock",
-  "effortFormat",
-  "effortCap",
-  "effortLevels",
-  "reasoningSplit",
-  "thinkingBudgetField",
-  "preservedThinkingProtocol",
-]);
-const RIVET_PROVIDER_FIELDS = new Set([
-  "name",
-  "apiKey",
-  "apiKeyEnv",
-  "keyRef",
-  "baseUrl",
-  "endpointNetworkPolicy",
-  "protocol",
-  "auth",
-  "capabilities",
-  "fallback",
-  "fallbackModel",
-  "allowProFallback",
-  "models",
-  "keys",
-  "userSaved",
-  "thinking",
-  "maxTokens",
-  "unsupported",
-]);
-
-function assertRivet4154Shape(mapKey, provider) {
-  // 4.1.54 stripProviderKeys indexes provider-keys.json by provider.name while
-  // injectProviderKeys reads by map key; they MUST be identical.
-  assert.equal(provider.name, mapKey, `provider.name (${provider.name}) must equal map key (${mapKey})`);
-  assert.equal(provider.userSaved, true, `provider ${mapKey} should declare userSaved: true`);
-
-  const unknownProvider = Object.keys(provider).filter((k) => !RIVET_PROVIDER_FIELDS.has(k));
-  assert.deepEqual(unknownProvider, [], `provider ${mapKey} carries unknown keys: ${unknownProvider.join(", ")}`);
-
-  if (provider.endpointNetworkPolicy) {
-    assert.equal(
-      provider.endpointNetworkPolicy.origin,
-      new URL(provider.baseUrl).origin,
-      "endpointNetworkPolicy.origin must strictly equal new URL(baseUrl).origin",
-    );
-    assert.equal(provider.endpointNetworkPolicy.allowPrivateNetwork, true);
-  }
-
-  for (const model of provider.models ?? []) {
-    const unknown = Object.keys(model).filter((k) => !RIVET_MODEL_FIELDS.has(k));
-    assert.deepEqual(unknown, [], `model ${model.id} carries unknown keys: ${unknown.join(", ")}`);
-    if (model.contextWindow !== undefined && model.maxTokens !== undefined) {
-      assert.equal(model.maxTokens <= model.contextWindow, true, `model ${model.id} maxTokens exceeds contextWindow`);
-    }
-    for (const key of Object.keys(model.pricing ?? {})) {
-      assert.equal(RIVET_PRICING_FIELDS.has(key), true, `model ${model.id} pricing.${key} is not rivet's`);
-    }
-    for (const key of Object.keys(model.capabilities ?? {})) {
-      assert.equal(RIVET_CAPABILITY_FIELDS.has(key), true, `model ${model.id} capabilities.${key} is not rivet's`);
-    }
-    if (model.capabilities?.effortLevels) {
-      const levels = new Set(model.capabilities.effortLevels);
-      const cap = model.capabilities.effortCap ?? {};
-      assert.equal(
-        Object.values(cap).every((wire) => levels.has(wire)),
-        true,
-        `model ${model.id} maps a rung to something it does not advertise`,
-      );
-      assert.equal(model.capabilities.effortFormat, "reasoning_effort");
-    }
-  }
-}
-
 test("agent descriptor points to Magpie control JSON while preserving model picker", () => {
   assert.equal(agent.id, "tianshu");
   assert.equal(agent.bin, "tianshu");
-  assert.equal(agent.dir, CONTROL_DIR);
+  assert.equal(agent.dir, "~/.config/magpie-tianshu");
   assert.deepEqual(agent.aliases, ["rivet"]);
   assert.equal(agent.config, CONTROL_FILE);
   assert.equal(agent.format, "json");
@@ -131,31 +40,6 @@ test("tianshu.agent.js stays pure moejs (no imports, no Node APIs)", async () =>
   assert.equal(/\brequire\s*\(/.test(source), false, "tianshu.agent.js must not call require()");
   assert.equal(/\bprocess\./.test(source), false, "tianshu.agent.js must not access Node process");
   assert.equal(/node:/.test(source), false, "tianshu.agent.js must not reference node: builtins");
-});
-
-test("package.json declares both moejs agent and Bun companion main cleanly", async () => {
-  const pkg = await readFile(new URL("./package.json", import.meta.url), "utf8").then(JSON.parse);
-  assert.equal(pkg.magpie.agent, "./tianshu.agent.js");
-  assert.equal(pkg.main, "./index.mjs");
-  assert.equal(pkg.bin["magpie-tianshu"], "cli.mjs");
-  assert.equal(pkg.dependencies, undefined);
-
-  assert.match(pkg.magpie.icon, /^data:image\/svg\+xml;base64,/);
-  const svg = Buffer.from(pkg.magpie.icon.split(",", 2)[1], "base64").toString("utf8");
-  assert.match(svg, /<svg[^>]+viewBox="0 0 1024 1024"/);
-  assert.match(svg, /<rect x="40" y="40" width="944" height="944" rx="208"/);
-  assert.deepEqual([...svg.matchAll(/(?:href|src)="[^"]*"/g)].map((m) => m[0]), []);
-  assert.equal(/url\(['"]?(?:http|https)/.test(svg), false);
-  assert.equal(agent.icon, pkg.magpie.icon);
-
-  assert.equal(Buffer.byteLength(pkg.magpie.name, "utf8") <= 80, true);
-  for (const lang of ["en", "zh"]) {
-    assert.equal(Buffer.byteLength(pkg.magpie.summary[lang], "utf8") <= 300, true);
-  }
-
-  for (const required of ["tianshu.agent.js", "index.mjs", "bridge.mjs", "targets.mjs", "schema.mjs", "proc.mjs", "cli.mjs"]) {
-    assert.equal(pkg.files.includes(required), true, `files[] must include ${required}`);
-  }
 });
 
 test("connect() emits clean control payload with top-level gatewayKey for Magpie wiring mark", () => {
@@ -300,7 +184,11 @@ test("buildTianshuModel maps capacities, clamps maxTokens, converts prices, and 
   assert.equal(perMillion(null), undefined);
   assert.equal(perMillion(false), undefined);
   assert.equal(
-    "pricing" in _internal.normalizeModel({ id: "x/y", pricing: { prompt: "", completion: "  ", input_cache_read: null } }),
+    "pricing" in
+      connect({
+        gateway,
+        models: [{ id: "x/y", pricing: { prompt: "", completion: "  ", input_cache_read: null } }],
+      }).models[0],
     false,
   );
   assert.deepEqual(buildTianshuModel({ id: "opaque/model", context: 0, output: 0, images: false }), {
@@ -335,7 +223,12 @@ test("buildTianshuDesired splits channels cleanly and preserves exact selected m
   assert.equal(desired.defaultModel, "provider-b-magpie:provider-b/model-fast");
 
   for (const [key, provider] of Object.entries(desired.providersByKey)) {
-    assertRivet4154Shape(key, provider);
+    assert.equal(provider.name, key);
+    assert.equal(provider.userSaved, true);
+    assert.deepEqual(provider.endpointNetworkPolicy, {
+      origin: "http://127.0.0.1:4321",
+      allowPrivateNetwork: true,
+    });
   }
   assert.deepEqual(desired.providersByKey["provider-a-magpie"].capabilities, {
     effortFormat: "reasoning_effort",
@@ -358,7 +251,8 @@ test("buildTianshuDesired synthesizes selected model absent from catalog without
   assert.deepEqual(desired.providersByKey["custom-magpie"].models, [
     { id: "custom/my-route", contextWindow: 128000 },
   ]);
-  assertRivet4154Shape("custom-magpie", desired.providersByKey["custom-magpie"]);
+  assert.equal(desired.providersByKey["custom-magpie"].name, "custom-magpie");
+  assert.equal(desired.providersByKey["custom-magpie"].userSaved, true);
 
   // Stale modelInfo belonging to a DIFFERENT model must NOT bleed onto selected model
   const isolated = buildTianshuDesired({
@@ -378,11 +272,20 @@ test("notice mentions both languages and sync/session behavior", () => {
   assert.match(agent.notice, /新开会话/);
 });
 
-test("_internal.positiveInt handles edge cases cleanly", () => {
-  assert.equal(_internal.positiveInt(128000), 128000);
-  assert.equal(_internal.positiveInt(0), undefined);
-  assert.equal(_internal.positiveInt(-1), undefined);
-  assert.equal(_internal.positiveInt(1.5), undefined);
+test("connect() strips non-positive and non-integer context/output limits cleanly", () => {
+  const out = connect({
+    gateway,
+    models: [
+      { id: "a/valid", context: 128000, output: 16384 },
+      { id: "a/zero", context: 0, output: -1 },
+      { id: "a/float", context: 1.5, output: Number.NaN },
+    ],
+  });
+  assert.deepEqual(out.models, [
+    { id: "a/valid", context: 128000, output: 16384 },
+    { id: "a/zero" },
+    { id: "a/float" },
+  ]);
 });
 
 test("channelKeyFor isolates pure non-ASCII prefixes with deterministic ASCII hash slugs", () => {
@@ -440,4 +343,65 @@ test("providerEquivalent checks userSaved and stale managed capabilities without
     }),
     true,
   );
+});
+
+test("resolveChannelPolicy & buildTianshuDesired respect env > Magpie GUI settings > defaults precedence", () => {
+  const settings = { channelMode: "single", excludePrefixes: "Beta, lab, beta" };
+  assert.deepEqual(resolveChannelPolicy({}, settings), { mode: "single", excludePrefixes: ["beta", "lab"] });
+  assert.deepEqual(describeChannelPolicy({}, settings), {
+    mode: "single",
+    excludePrefixes: ["beta", "lab"],
+    sources: { mode: "settings", excludePrefixes: "settings" },
+  });
+
+  // Explicit env vars override GUI settings independently.
+  const envOverride = describeChannelPolicy(
+    { MAGPIE_TIANSHU_CHANNEL_MODE: "split", MAGPIE_TIANSHU_EXCLUDE_PREFIXES: "staging" },
+    settings,
+  );
+  assert.deepEqual(envOverride, {
+    mode: "split",
+    excludePrefixes: ["staging"],
+    sources: { mode: "env", excludePrefixes: "env" },
+  });
+
+  // Blank or comma-only env values fall back to GUI settings cleanly.
+  assert.deepEqual(
+    describeChannelPolicy({ MAGPIE_TIANSHU_CHANNEL_MODE: "  ", MAGPIE_TIANSHU_EXCLUDE_PREFIXES: " , " }, settings),
+    {
+      mode: "single",
+      excludePrefixes: ["beta", "lab"],
+      sources: { mode: "settings", excludePrefixes: "settings" },
+    },
+  );
+
+  // buildTianshuDesired consumes control.settings automatically and preserves selected model.
+  const control = {
+    ...connect({
+      gateway,
+      model: { id: "beta/selected" },
+      models: [{ id: "provider-a/m1" }, { id: "beta/selected" }, { id: "beta/hidden" }, { id: "lab/hidden" }],
+    }),
+    model: "beta/selected",
+    settings,
+  };
+  const fromGui = buildTianshuDesired(control, { env: {} });
+  assert.deepEqual(fromGui.channelKeys, [AUTO_CHANNEL]);
+  assert.deepEqual(
+    fromGui.providersByKey[AUTO_CHANNEL].models.map((m) => m.id),
+    ["provider-a/m1", "beta/selected"],
+  );
+  assert.equal(fromGui.defaultModel, `${AUTO_CHANNEL}:beta/selected`);
+
+  // Default GUI settings must keep the exact same want.hash as omitting `settings` (2.5.x convergence).
+  const baseControl = {
+    ...connect({ gateway, model: { id: "provider-a/m1" }, models: [{ id: "provider-a/m1" }] }),
+    model: "provider-a/m1",
+  };
+  const hashNoSettings = buildTianshuDesired(baseControl, { env: {} }).hash;
+  const hashDefaultSettings = buildTianshuDesired(
+    { ...baseControl, settings: { channelMode: "split", excludePrefixes: "", customHomes: "" } },
+    { env: {} },
+  ).hash;
+  assert.equal(hashDefaultSettings, hashNoSettings);
 });

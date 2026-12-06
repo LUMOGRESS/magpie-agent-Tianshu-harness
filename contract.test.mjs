@@ -14,7 +14,7 @@ import {
   resolveChannelPolicy,
 } from "./schema.mjs";
 import { defaultRivetHome, discoverTargets, launcherConfigPath } from "./targets.mjs";
-import { connect } from "./tianshu.agent.js";
+import { agent, connect } from "./tianshu.agent.js";
 
 const TIANSHU_4154_CONTRACT = {
   providerFields: new Set([
@@ -67,7 +67,6 @@ const TIANSHU_4154_CONTRACT = {
 };
 
 const gateway = {
-  url: "http://127.0.0.1:4321",
   v1: "http://127.0.0.1:4321/v1",
   key: "sk-contract-test",
 };
@@ -98,11 +97,24 @@ function assertStrictContract(desired) {
       for (const field of Object.keys(model)) {
         assert.equal(TIANSHU_4154_CONTRACT.modelFields.has(field), true, `unknown model field: ${field}`);
       }
+      if (model.contextWindow !== undefined && model.maxTokens !== undefined) {
+        assert.equal(model.maxTokens <= model.contextWindow, true, `model ${model.id} maxTokens exceeds contextWindow`);
+      }
       for (const field of Object.keys(model.pricing ?? {})) {
         assert.equal(TIANSHU_4154_CONTRACT.pricingFields.has(field), true, `unknown pricing field: ${field}`);
       }
       for (const field of Object.keys(model.capabilities ?? {})) {
         assert.equal(TIANSHU_4154_CONTRACT.capabilityFields.has(field), true, `unknown capability field: ${field}`);
+      }
+      if (model.capabilities?.effortLevels) {
+        const levels = new Set(model.capabilities.effortLevels);
+        const cap = model.capabilities.effortCap ?? {};
+        assert.equal(
+          Object.values(cap).every((wire) => levels.has(wire)),
+          true,
+          `model ${model.id} maps an effortCap rung not in effortLevels`,
+        );
+        assert.equal(model.capabilities.effortFormat, "reasoning_effort");
       }
     }
   }
@@ -218,11 +230,114 @@ test("contract: cross-platform Tianshu 4.1.54+ path resolution (Windows, macOS, 
   assert.equal(isManagedChannelKey(channelKeyFor("中文分组/m1")), true);
 });
 
-test("contract: package.json ships doctor.mjs, stays zero-dep, and keeps npm 11 bin normalized", async () => {
+test("contract: package.json manifest, icon SVG, bilingual summary, and zero-dep contract", async () => {
   const pkg = JSON.parse(await readFile(new URL("./package.json", import.meta.url), "utf8"));
-  assert.equal(pkg.dependencies, undefined);
+  assert.equal(pkg.magpie.agent, "./tianshu.agent.js");
+  assert.equal(pkg.main, "./index.mjs");
   assert.equal(pkg.bin["magpie-tianshu"], "cli.mjs");
-  assert.equal(pkg.files.includes("doctor.mjs"), true);
+  assert.equal(pkg.dependencies, undefined);
+
+  assert.match(pkg.magpie.icon, /^data:image\/svg\+xml;base64,/);
+  const svg = Buffer.from(pkg.magpie.icon.split(",", 2)[1], "base64").toString("utf8");
+  assert.match(svg, /<svg[^>]+viewBox="0 0 1024 1024"/);
+  assert.match(svg, /<rect x="40" y="40" width="944" height="944" rx="208"/);
+  assert.deepEqual([...svg.matchAll(/(?:href|src)="[^"]*"/g)].map((m) => m[0]), []);
+  assert.equal(/url\(['"]?(?:http|https)/.test(svg), false);
+  assert.equal(agent.icon, pkg.magpie.icon);
+
+  assert.equal(Buffer.byteLength(pkg.magpie.name, "utf8") <= 80, true);
+  for (const lang of ["en", "zh"]) {
+    assert.equal(Buffer.byteLength(pkg.magpie.summary[lang], "utf8") <= 300, true);
+  }
+
+  for (const required of [
+    "tianshu.agent.js",
+    "index.mjs",
+    "bridge.mjs",
+    "targets.mjs",
+    "schema.mjs",
+    "proc.mjs",
+    "doctor.mjs",
+    "cli.mjs",
+  ]) {
+    assert.equal(pkg.files.includes(required), true, `files[] must include ${required}`);
+  }
   assert.equal(pkg.files.includes("docs"), false);
   assert.equal(pkg.files.includes("contract.test.mjs"), false);
+});
+
+test("contract: agent.settings strictly satisfies Magpie internal/agentplug/agentplug.go checkSettings()", () => {
+  // Exact constraints mirrored from yetone/magpie internal/agentplug/agentplug.go:650-759.
+  const ID_OK = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+  const RESERVED_KEYS = new Set(["model", "provider", "effort", "subagent"]);
+  const MAX_SETTINGS = 24;
+  const MAX_OPTIONS = 24;
+
+  assert.equal(Array.isArray(agent.settings), true);
+  assert.ok(agent.settings.length >= 1 && agent.settings.length <= MAX_SETTINGS);
+
+  const takenPaths = [agent.model, ...(agent.merge ?? [])].filter(Boolean);
+  const seenKeys = new Set();
+  const seenPaths = [];
+
+  for (const s of agent.settings) {
+    const key = String(s.key ?? "").trim();
+    const label = String(s.label ?? "").trim();
+    const type = String(s.type ?? "").trim().toLowerCase();
+    const pathKey = String(s.path ?? "").trim() || key;
+    const file = String(s.file ?? "").trim() || agent.config;
+
+    assert.match(key, ID_OK, `invalid setting key: ${key}`);
+    assert.equal(RESERVED_KEYS.has(key), false, `reserved setting key: ${key}`);
+    assert.equal(seenKeys.has(key), false, `duplicate setting key: ${key}`);
+    seenKeys.add(key);
+
+    assert.ok(label.length > 0, `setting ${key} must have a non-empty label`);
+    assert.equal(typeof s.labels?.zh, "string", `setting ${key} should include zh label`);
+    assert.ok(s.labels.zh.trim().length > 0);
+    assert.equal(file, agent.config, `setting ${key} must target agent.config`);
+
+    for (const taken of takenPaths) {
+      assert.equal(
+        pathKey === taken || pathKey.startsWith(`${taken}.`) || taken.startsWith(`${pathKey}.`),
+        false,
+        `setting ${key} path ${pathKey} overlaps magpie key ${taken}`,
+      );
+    }
+    for (const prev of seenPaths) {
+      assert.equal(
+        pathKey === prev || pathKey.startsWith(`${prev}.`) || prev.startsWith(`${pathKey}.`),
+        false,
+        `setting ${key} path ${pathKey} overlaps another setting path ${prev}`,
+      );
+    }
+    seenPaths.push(pathKey);
+
+    if (type === "toggle") {
+      assert.equal(typeof s.default, "boolean");
+      assert.equal(s.options?.length ?? 0, 0);
+    } else if (type === "choice") {
+      assert.equal(Array.isArray(s.options), true);
+      assert.ok(s.options.length >= 2 && s.options.length <= MAX_OPTIONS);
+      const vals = new Set();
+      for (const opt of s.options) {
+        const v = String(opt.value ?? "").trim();
+        assert.ok(v.length > 0 && !/[\r\n]/.test(v), `invalid option value in ${key}`);
+        assert.equal(vals.has(v), false, `duplicate option ${v} in ${key}`);
+        vals.add(v);
+      }
+      assert.equal(typeof s.default, "string");
+      assert.equal(vals.has(s.default), true, `choice ${key} default must match an option value`);
+    } else if (type === "text") {
+      assert.equal(typeof s.default, "string");
+      assert.equal(/[\r\n]/.test(s.default), false);
+      assert.equal(s.options?.length ?? 0, 0);
+    } else {
+      assert.fail(`unexpected setting type: ${type}`);
+    }
+  }
+
+  // connect() must never write into any setting's root path.
+  const connOut = connect({ gateway, model: { id: "auto/default" }, models: [{ id: "auto/default" }] });
+  assert.equal("settings" in connOut, false);
 });

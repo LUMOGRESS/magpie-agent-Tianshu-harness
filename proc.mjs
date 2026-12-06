@@ -8,7 +8,7 @@ function validPid(pid) {
   return Number.isSafeInteger(pid) && pid > 0;
 }
 
-export function processZombie(
+function processZombie(
   pid,
   { procRoot = "/proc", readFile = (file) => readFileSync(file, "utf8") } = {},
 ) {
@@ -25,7 +25,7 @@ export function processZombie(
   return state === "Z" || state === "X";
 }
 
-export function processStatus(pid, deps = {}) {
+function processStatus(pid, deps = {}) {
   const kill = deps.kill ?? ((target, signal) => process.kill(target, signal));
   if (!validPid(pid)) return { state: "invalid" };
   let permission = false;

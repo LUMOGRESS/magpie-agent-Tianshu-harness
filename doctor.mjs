@@ -5,8 +5,13 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { diagnoseTarget, pathsFor } from "./bridge.mjs";
-import { buildTianshuDesired, endpointNetworkPolicyFor, parseGatewayUrl, resolveChannelPolicy } from "./schema.mjs";
+import { diagnoseTarget, extractControlSettings, pathsFor, resolveDiscoverOpts } from "./bridge.mjs";
+import {
+  buildTianshuDesired,
+  describeChannelPolicy,
+  endpointNetworkPolicyFor,
+  parseGatewayUrl,
+} from "./schema.mjs";
 import { discoverTargets } from "./targets.mjs";
 
 const TIANSHU_PLUGIN_RE = /(?:^|[^a-z0-9])tianshu|(?:^|[^a-z0-9])rivet(?:[^a-z0-9]|harness|$)|天枢/i;
@@ -45,7 +50,7 @@ function readJsonQuiet(file) {
 }
 
 /** Lightweight TCP reachability probe (no HTTP request, no API spend, no secrets). */
-export function probeTcpEndpoint(baseUrl, { timeoutMs = 2000 } = {}) {
+function probeTcpEndpoint(baseUrl, { timeoutMs = 2000 } = {}) {
   let url;
   try {
     url = parseGatewayUrl(baseUrl);
@@ -110,11 +115,29 @@ export async function runDoctor(
   } = {},
 ) {
   const checks = [];
-  const policy = resolveChannelPolicy(discoverOpts.env ?? process.env);
-  const { targets, detected } = discoverTargets(discoverOpts);
-
   // 1. Control file & intent
   const controlRead = readJsonQuiet(p.control);
+  const controlSettings = !controlRead.error ? extractControlSettings(controlRead.data) : null;
+
+  const env = discoverOpts.env ?? process.env;
+  const describedPolicy = describeChannelPolicy(env, controlSettings);
+  const resolvedDiscoverOpts = resolveDiscoverOpts(discoverOpts, controlSettings);
+  const { targets, detected } = discoverTargets(resolvedDiscoverOpts);
+
+  const hasEnvTargets = targets.some(
+    (t) => t.source === "MAGPIE_TIANSHU_CONFIG" || t.source === "MAGPIE_TIANSHU_HOMES",
+  );
+  const hasSettingsTargets = targets.some((t) => t.source === "settings.customHomes");
+  const customHomesSource = hasEnvTargets ? "env" : hasSettingsTargets ? "settings" : "auto";
+  const policy = {
+    mode: describedPolicy.mode,
+    excludePrefixes: describedPolicy.excludePrefixes,
+    sources: {
+      ...describedPolicy.sources,
+      targets: customHomesSource,
+    },
+  };
+
   let want = null;
   if (!controlRead.exists) {
     checks.push({
@@ -330,9 +353,22 @@ export async function runDoctor(
 
 /** Renders a concise human-readable terminal report for `magpie-tianshu doctor`. */
 export function formatDoctorReport(report) {
+  const modeSrc = report.policy.sources?.mode && report.policy.sources.mode !== "default"
+    ? ` (${report.policy.sources.mode})`
+    : "";
+  const excludeSrc =
+    report.policy.excludePrefixes.length &&
+    report.policy.sources?.excludePrefixes &&
+    report.policy.sources.excludePrefixes !== "default"
+      ? ` (${report.policy.sources.excludePrefixes})`
+      : "";
+  const targetSrc =
+    report.policy.sources?.targets && report.policy.sources.targets !== "auto"
+      ? `, targets=${report.policy.sources.targets}`
+      : "";
   const lines = [
     `magpie-tianshu doctor — pass: ${report.summary.pass}, warn: ${report.summary.warn}, fail: ${report.summary.fail}`,
-    `policy: mode=${report.policy.mode}${report.policy.excludePrefixes.length ? `, exclude=${report.policy.excludePrefixes.join(",")}` : ""}`,
+    `policy: mode=${report.policy.mode}${modeSrc}${report.policy.excludePrefixes.length ? `, exclude=${report.policy.excludePrefixes.join(",")}${excludeSrc}` : ""}${targetSrc}`,
   ];
   for (const check of report.checks) {
     const tag = check.status === "ok" ? "[OK]  " : check.status === "warn" ? "[WARN]" : "[FAIL]";

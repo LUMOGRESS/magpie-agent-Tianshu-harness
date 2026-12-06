@@ -24,7 +24,7 @@
 //    working while letting the companion bridge split providers cleanly by
 //    subscription software (<software>-magpie / auto-magpie).
 
-export const CONTROL_DIR = "~/.config/magpie-tianshu";
+const CONTROL_DIR = "~/.config/magpie-tianshu";
 export const CONTROL_FILE = "~/.config/magpie-tianshu/connection.json";
 
 // Tianshu's own app-icon.svg (Tianshu-harness/docs/brand/assets/), inlined
@@ -51,6 +51,47 @@ export const agent = {
   ua: ["tianshu", "rivet"],
   notice:
     "Keep Magpie running so the bridge syncs Tianshu 4.1.54+ (Desktop & CLI). Reopen Tianshu's model picker or start a new session to apply changes. 保持 Magpie 运行以便同步天枢 4.1.54+（桌面端与 CLI）；重新打开模型列表或新开会话后生效。",
+  // Native Magpie agent settings (Magpie >= 0.1.51xx). Values are stored under
+  // `settings.*` inside connection.json and preserved by Magpie across Connect,
+  // Sync, and Disconnect. Explicit environment variables still take precedence.
+  settings: [
+    {
+      key: "channel-mode",
+      label: "Channel organization",
+      labels: { zh: "天枢渠道拆分方式" },
+      hint: "Split Magpie models into one Tianshu provider per subscription (<software>-magpie), or merge all models into auto-magpie.",
+      hints: { zh: "按订阅软件拆分为多个天枢渠道（<software>-magpie），或合并为单个 auto-magpie 渠道。" },
+      type: "choice",
+      options: [
+        { value: "split", label: "Split by subscription", labels: { zh: "按订阅分渠道" } },
+        { value: "single", label: "Single channel", labels: { zh: "合并单渠道" } },
+      ],
+      default: "split",
+      path: "settings.channelMode",
+    },
+    {
+      key: "exclude-prefixes",
+      label: "Exclude subscription prefixes",
+      labels: { zh: "排除订阅前缀" },
+      hint: "Comma-separated prefixes to skip when syncing to Tianshu (e.g. beta,lab). The selected default model is still kept.",
+      hints: { zh: "同步到天枢时跳过的订阅前缀（逗号分隔，如 beta,lab）；当前选中的默认模型仍会保留。" },
+      type: "text",
+      default: "",
+      path: "settings.excludePrefixes",
+      advanced: true,
+    },
+    {
+      key: "custom-homes",
+      label: "Custom Tianshu .rivet directories",
+      labels: { zh: "自定义天枢 .rivet 目录" },
+      hint: "Optional override for portable or custom .rivet paths (use ';' on Windows, ':' on macOS/Linux). Leave blank for auto-discovery.",
+      hints: { zh: "可选覆盖便携版或自定义 .rivet 目录（Windows 用 ';' 分隔，macOS/Linux 用 ':' 分隔）；留空则自动发现。" },
+      type: "text",
+      default: "",
+      path: "settings.customHomes",
+      advanced: true,
+    },
+  ],
 };
 
 /** Positive integer token limit; 0 and non-integers mean unknown. */
@@ -135,5 +176,3 @@ export function connect({ gateway, model, models } = {}) {
 
   return out;
 }
-
-export const _internal = { normalizeModel, positiveInt };

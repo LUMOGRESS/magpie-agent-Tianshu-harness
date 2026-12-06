@@ -3,7 +3,7 @@
 //
 // Exact priority mirrored from Tianshu-harness v4.1.54
 // (src/config/paths.ts & docs/desktop-guide.md):
-//   1. Explicit plugin overrides: MAGPIE_TIANSHU_CONFIG / MAGPIE_TIANSHU_HOMES
+//   1. Explicit plugin overrides: MAGPIE_TIANSHU_CONFIG / MAGPIE_TIANSHU_HOMES > settings.customHomes
 //   2. Tianshu env overrides:     RIVET_CONFIG_PATH / RIVET_HOME
 //   3. Desktop portable mode:     <installDir>/TianshuData/.rivet (Windows non-Program-Files)
 //   4. Desktop launcher.json:     rivetHome in app.tianshu.desktop/launcher.json
@@ -26,7 +26,6 @@ const REG_SEARCH_TERMS = ["Tianshu", "天枢"];
 
 let registryCache = { at: 0, dirs: [] };
 let registryRefreshInFlight = null;
-let registryGeneration = 0;
 let binCache = { at: 0, found: false };
 
 /** Decodes Windows CLI output (UTF-8 when valid, falling back to GB18030/CP936). */
@@ -49,6 +48,15 @@ function cleanEnvPath(raw, platform) {
   let s = raw.trim();
   if (platform === "win32") s = s.replace(/^"+|"+$/g, "").trim();
   return s;
+}
+
+function splitPathList(raw, platform) {
+  const cleaned = cleanEnvPath(raw, platform);
+  if (!cleaned) return [];
+  return cleaned
+    .split(platform === "win32" ? ";" : ":")
+    .map((s) => cleanEnvPath(s, platform))
+    .filter(Boolean);
 }
 
 function pathModFor(platform) {
@@ -80,7 +88,7 @@ export function launcherConfigPath({ platform = process.platform, env = process.
 }
 
 /** Reads `rivetHome` from Tianshu Desktop's `launcher.json`, returning undefined if absent/corrupt. */
-export function readLauncherRivetHome(opts = {}) {
+function readLauncherRivetHome(opts = {}) {
   const readText = opts.readText ?? ((file) => fs.readFileSync(file, "utf8"));
   const file = opts.launcherPath ?? launcherConfigPath(opts);
   try {
@@ -191,7 +199,6 @@ function execRegAsync(args, timeout) {
 
 function refreshWindowsInstallDirsAsync() {
   if (registryRefreshInFlight) return registryRefreshInFlight;
-  const gen = registryGeneration;
   registryRefreshInFlight = (async () => {
     try {
       const keys = new Set();
@@ -206,13 +213,11 @@ function refreshWindowsInstallDirsAsync() {
         const detail = await execRegAsync(["query", key], 1000);
         found.push(...parseWindowsUninstallOutput(detail));
       }
-      if (gen === registryGeneration) {
-        registryCache = { at: Date.now(), dirs: [...new Set(found)] };
-      }
+      registryCache = { at: Date.now(), dirs: [...new Set(found)] };
     } catch {
       // Ignore background registry refresh errors to keep shared host resilient.
     } finally {
-      if (gen === registryGeneration) registryRefreshInFlight = null;
+      registryRefreshInFlight = null;
     }
   })();
   return registryRefreshInFlight;
@@ -298,9 +303,16 @@ export function discoverTargets(opts = {}) {
   const seen = new Set();
   let detected = false;
 
+  const expandHome = (raw) => {
+    const trimmed = raw.trim();
+    if (trimmed === "~") return home;
+    if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) return p.join(home, trimmed.slice(2));
+    return trimmed;
+  };
+
   const addConfig = (configPath, source, { markDetected = true } = {}) => {
     if (typeof configPath !== "string" || !configPath.trim()) return;
-    const resolvedConfig = p.resolve(configPath.trim());
+    const resolvedConfig = p.resolve(expandHome(configPath));
     const key = canonicalTargetKey(resolvedConfig, platform);
     if (seen.has(key)) {
       if (markDetected) detected = true;
@@ -320,23 +332,26 @@ export function discoverTargets(opts = {}) {
 
   const addHome = (rivetHome, source, options) => {
     if (typeof rivetHome !== "string" || !rivetHome.trim()) return;
-    const resolvedHome = p.resolve(rivetHome.trim());
+    const resolvedHome = p.resolve(expandHome(rivetHome));
     addConfig(p.join(resolvedHome, "config.json"), source, options);
   };
 
   // 1. Explicit plugin overrides (highest priority, exclusive when provided).
+  //    Env overrides win over Magpie GUI `settings.customHomes`.
   const overrideConfig = cleanEnvPath(env.MAGPIE_TIANSHU_CONFIG, platform);
-  const overrideHomesRaw = cleanEnvPath(env.MAGPIE_TIANSHU_HOMES, platform);
-  const overrideHomeList = overrideHomesRaw
-    ? overrideHomesRaw
-        .split(platform === "win32" ? ";" : ":")
-        .map((s) => cleanEnvPath(s, platform))
-        .filter(Boolean)
-    : [];
+  const overrideHomeList = splitPathList(env.MAGPIE_TIANSHU_HOMES, platform);
   if (overrideConfig || overrideHomeList.length > 0) {
     if (overrideConfig) addConfig(overrideConfig, "MAGPIE_TIANSHU_CONFIG");
     for (const dir of overrideHomeList) {
       addHome(dir, "MAGPIE_TIANSHU_HOMES");
+    }
+    return { targets, detected: true };
+  }
+
+  const settingsHomeList = splitPathList(opts.customHomes, platform);
+  if (settingsHomeList.length > 0) {
+    for (const dir of settingsHomeList) {
+      addHome(dir, "settings.customHomes");
     }
     return { targets, detected: true };
   }
@@ -421,11 +436,4 @@ export function discoverTargets(opts = {}) {
   }
 
   return { targets, detected };
-}
-
-export function _resetCaches() {
-  registryGeneration += 1;
-  registryCache = { at: 0, dirs: [] };
-  registryRefreshInFlight = null;
-  binCache = { at: 0, found: false };
 }

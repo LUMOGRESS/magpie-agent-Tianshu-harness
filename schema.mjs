@@ -17,8 +17,8 @@ import crypto from "node:crypto";
 import net from "node:net";
 
 export const AUTO_CHANNEL = "auto-magpie";
-export const CHANNEL_SUFFIX = "-magpie";
-export const ROUTING_PREFIX = "auto";
+const CHANNEL_SUFFIX = "-magpie";
+const ROUTING_PREFIX = "auto";
 
 const MANAGED_KEY_RE = /^[a-z0-9][a-z0-9-]*-magpie$/;
 
@@ -52,7 +52,7 @@ export function isManagedChannelKey(key) {
 }
 
 /** Extracts the lowercase subscription prefix before the first `/`, or `""` for bare ids. */
-export function modelPrefixOf(modelId) {
+function modelPrefixOf(modelId) {
   if (typeof modelId !== "string") return "";
   const trimmed = modelId.trim();
   const at = trimmed.indexOf("/");
@@ -60,23 +60,73 @@ export function modelPrefixOf(modelId) {
   return trimmed.slice(0, at).trim().toLowerCase();
 }
 
-/** Reads optional channel organization policy from environment variables. */
-export function resolveChannelPolicy(env = process.env) {
-  const modeRaw =
-    typeof env?.MAGPIE_TIANSHU_CHANNEL_MODE === "string"
-      ? env.MAGPIE_TIANSHU_CHANNEL_MODE.trim().toLowerCase()
-      : "";
-  const mode = modeRaw === "single" ? "single" : "split";
-  const excludeRaw =
-    typeof env?.MAGPIE_TIANSHU_EXCLUDE_PREFIXES === "string" ? env.MAGPIE_TIANSHU_EXCLUDE_PREFIXES : "";
-  const excludePrefixes = [
+/** Parses a comma-separated list of lowercase subscription prefixes. */
+function parseExcludePrefixes(raw) {
+  if (typeof raw !== "string") return [];
+  return [
     ...new Set(
-      excludeRaw
+      raw
         .split(",")
         .map((s) => s.trim().toLowerCase())
         .filter(Boolean),
     ),
   ].sort();
+}
+
+/**
+ * Resolves channel organization policy with precedence:
+ * explicit env vars > Magpie GUI `control.settings` > defaults (`split`, `[]`).
+ * Returns `{ mode, excludePrefixes, sources }`.
+ */
+export function describeChannelPolicy(env = process.env, controlSettings = null) {
+  const settingsObj =
+    controlSettings && typeof controlSettings === "object" && !Array.isArray(controlSettings)
+      ? controlSettings
+      : null;
+
+  const envModeRaw =
+    typeof env?.MAGPIE_TIANSHU_CHANNEL_MODE === "string"
+      ? env.MAGPIE_TIANSHU_CHANNEL_MODE.trim().toLowerCase()
+      : "";
+  const settingsModeRaw =
+    typeof settingsObj?.channelMode === "string" ? settingsObj.channelMode.trim().toLowerCase() : "";
+
+  let mode = "split";
+  let modeSource = "default";
+  if (envModeRaw) {
+    mode = envModeRaw === "single" ? "single" : "split";
+    modeSource = "env";
+  } else if (settingsModeRaw) {
+    mode = settingsModeRaw === "single" ? "single" : "split";
+    modeSource = "settings";
+  }
+
+  const envExcludeList = parseExcludePrefixes(env?.MAGPIE_TIANSHU_EXCLUDE_PREFIXES);
+  const settingsExcludeList = parseExcludePrefixes(settingsObj?.excludePrefixes);
+
+  let excludePrefixes = [];
+  let excludeSource = "default";
+  if (envExcludeList.length > 0) {
+    excludePrefixes = envExcludeList;
+    excludeSource = "env";
+  } else if (settingsExcludeList.length > 0) {
+    excludePrefixes = settingsExcludeList;
+    excludeSource = "settings";
+  }
+
+  return {
+    mode,
+    excludePrefixes,
+    sources: {
+      mode: modeSource,
+      excludePrefixes: excludeSource,
+    },
+  };
+}
+
+/** Reads optional channel organization policy (env overrides > Magpie GUI settings > defaults). */
+export function resolveChannelPolicy(env = process.env, controlSettings = null) {
+  const { mode, excludePrefixes } = describeChannelPolicy(env, controlSettings);
   return { mode, excludePrefixes };
 }
 
@@ -151,7 +201,7 @@ export function endpointNetworkPolicyFor(baseUrl) {
 }
 
 /** Positive integer token count; 0 or non-integers mean unknown. */
-export function positiveInt(value) {
+function positiveInt(value) {
   return Number.isInteger(value) && value > 0 ? value : undefined;
 }
 
@@ -249,7 +299,11 @@ export function canonicalJSON(value) {
 export function buildTianshuDesired(control, opts = {}) {
   if (!control || typeof control !== "object" || Array.isArray(control)) return null;
 
-  const policy = opts.policy ?? resolveChannelPolicy(opts.env ?? process.env);
+  const controlSettings =
+    control.settings && typeof control.settings === "object" && !Array.isArray(control.settings)
+      ? control.settings
+      : null;
+  const policy = opts.policy ?? resolveChannelPolicy(opts.env ?? process.env, controlSettings);
   const excludeSet = new Set(policy.excludePrefixes);
   const channelFor = (id) => (policy.mode === "single" ? AUTO_CHANNEL : channelKeyFor(id));
 
@@ -398,7 +452,7 @@ export function buildTianshuDesired(control, opts = {}) {
 const DEFAULT_CONTEXT_WINDOW = 524_288;
 const DEFAULT_MAX_TOKENS = 65_536;
 
-export function inferModelContextWindow(modelId) {
+function inferModelContextWindow(modelId) {
   const match = String(modelId).toLowerCase().match(/(\d+)\s*([km])(?=$|[-_.\s@:])/);
   if (!match) return undefined;
   const n = Number(match[1]);
@@ -407,7 +461,7 @@ export function inferModelContextWindow(modelId) {
 }
 
 /** Projects a model entry to Tianshu's post-Zod transformed shape for convergence comparison. */
-export function normalizeModelForCompare(model) {
+function normalizeModelForCompare(model) {
   if (!model || typeof model !== "object" || typeof model.id !== "string") return null;
   const contextWindow =
     positiveInt(model.contextWindow) ?? inferModelContextWindow(model.id) ?? DEFAULT_CONTEXT_WINDOW;
