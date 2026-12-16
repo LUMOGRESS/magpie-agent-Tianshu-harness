@@ -1,6 +1,6 @@
 // Schema, provider-keys, and path-precedence contract snapshot tests pinned to
-// Tianshu (rivet harness) v4.1.54+. Update these assertions intentionally when
-// tracking future Tianshu 4.2+ / 5.x configuration schema changes.
+// Tianshu·Lyra 1.0+ (originating in v4.1.54). Update these assertions intentionally
+// when tracking future Tianshu·Lyra configuration schema changes.
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -10,13 +10,14 @@ import {
   AUTO_CHANNEL,
   buildTianshuDesired,
   channelKeyFor,
+  endpointNetworkPolicyFor,
   isManagedChannelKey,
   resolveChannelPolicy,
 } from "./schema.mjs";
 import { defaultRivetHome, discoverTargets, launcherConfigPath } from "./targets.mjs";
 import { agent, connect } from "./tianshu.agent.js";
 
-const TIANSHU_4154_CONTRACT = {
+const TIANSHU_LYRA_CONTRACT = {
   providerFields: new Set([
     "name",
     "apiKey",
@@ -36,6 +37,7 @@ const TIANSHU_4154_CONTRACT = {
     "thinking",
     "maxTokens",
     "unsupported",
+    "usageCalibrationFactor",
   ]),
   modelFields: new Set([
     "id",
@@ -80,12 +82,12 @@ function assertStrictContract(desired) {
     assert.equal(prov.protocol, "openai");
 
     for (const field of Object.keys(prov)) {
-      assert.equal(TIANSHU_4154_CONTRACT.providerFields.has(field), true, `unknown provider field: ${field}`);
+      assert.equal(TIANSHU_LYRA_CONTRACT.providerFields.has(field), true, `unknown provider field: ${field}`);
     }
     if (prov.endpointNetworkPolicy) {
       for (const field of Object.keys(prov.endpointNetworkPolicy)) {
         assert.equal(
-          TIANSHU_4154_CONTRACT.endpointPolicyFields.has(field),
+          TIANSHU_LYRA_CONTRACT.endpointPolicyFields.has(field),
           true,
           `unknown endpointNetworkPolicy field: ${field}`,
         );
@@ -95,16 +97,16 @@ function assertStrictContract(desired) {
     }
     for (const model of prov.models ?? []) {
       for (const field of Object.keys(model)) {
-        assert.equal(TIANSHU_4154_CONTRACT.modelFields.has(field), true, `unknown model field: ${field}`);
+        assert.equal(TIANSHU_LYRA_CONTRACT.modelFields.has(field), true, `unknown model field: ${field}`);
       }
       if (model.contextWindow !== undefined && model.maxTokens !== undefined) {
         assert.equal(model.maxTokens <= model.contextWindow, true, `model ${model.id} maxTokens exceeds contextWindow`);
       }
       for (const field of Object.keys(model.pricing ?? {})) {
-        assert.equal(TIANSHU_4154_CONTRACT.pricingFields.has(field), true, `unknown pricing field: ${field}`);
+        assert.equal(TIANSHU_LYRA_CONTRACT.pricingFields.has(field), true, `unknown pricing field: ${field}`);
       }
       for (const field of Object.keys(model.capabilities ?? {})) {
-        assert.equal(TIANSHU_4154_CONTRACT.capabilityFields.has(field), true, `unknown capability field: ${field}`);
+        assert.equal(TIANSHU_LYRA_CONTRACT.capabilityFields.has(field), true, `unknown capability field: ${field}`);
       }
       if (model.capabilities?.effortLevels) {
         const levels = new Set(model.capabilities.effortLevels);
@@ -196,7 +198,7 @@ test("contract: optional channel policies (single mode and prefix exclusion) pre
   assert.deepEqual(resolveChannelPolicy({}), { mode: "split", excludePrefixes: [] });
 });
 
-test("contract: cross-platform Tianshu 4.1.54+ path resolution (Windows, macOS, Linux)", () => {
+test("contract: cross-platform Tianshu·Lyra (and v4.1.54+) path resolution & IPv6 Fake-IP policy", () => {
   assert.equal(
     defaultRivetHome({ platform: "win32", env: { LOCALAPPDATA: "C:\\Users\\Dev\\AppData\\Local" }, home: "C:\\Users\\Dev" }),
     "C:\\Users\\Dev\\AppData\\Local\\.rivet",
@@ -209,22 +211,51 @@ test("contract: cross-platform Tianshu 4.1.54+ path resolution (Windows, macOS, 
     "/home/dev/.config/app.tianshu.desktop/launcher.json",
   );
 
-  // Linux Desktop pre-first-launch auto-detection (Flatpak / .desktop / binary).
-  const linuxDesktop = discoverTargets({
-    platform: "linux",
-    home: "/home/dev",
+  // Tianshu·Lyra IPv6 Fake-IP (fc00::/18) proxy addresses receive endpointNetworkPolicy.
+  assert.deepEqual(endpointNetworkPolicyFor("http://[fc00::1]:4321/v1"), {
+    origin: "http://[fc00::1]:4321",
+    allowPrivateNetwork: true,
+  });
+
+  // macOS Desktop pre-first-launch auto-detection (Tianshu.app and Tianshu-Lyra.app).
+  const macLyra = discoverTargets({
+    platform: "darwin",
+    home: "/Users/dev",
     env: {},
-    exists: (p) => p === "/home/dev/.local/share/applications/tianshu.desktop",
+    exists: (p) => p === "/Applications/Tianshu-Lyra.app",
     readText: () => {
       throw new Error("ENOENT");
     },
     hasCliBin: () => false,
   });
-  assert.equal(linuxDesktop.detected, true);
+  assert.equal(macLyra.detected, true);
   assert.deepEqual(
-    linuxDesktop.targets.map((t) => [t.source, t.configPath]),
-    [["platform-default", "/home/dev/.rivet/config.json"]],
+    macLyra.targets.map((t) => [t.source, t.configPath]),
+    [["platform-default", "/Users/dev/.rivet/config.json"]],
   );
+
+  // Linux Desktop pre-first-launch auto-detection (AppImage / .desktop / Flatpak / binary).
+  for (const hitPath of [
+    "/home/dev/.local/share/applications/tianshu.desktop",
+    "/home/dev/Applications/Tianshu-Lyra.AppImage",
+    "/home/dev/.local/share/applications/tianshu-lyra.desktop",
+  ]) {
+    const linuxDesktop = discoverTargets({
+      platform: "linux",
+      home: "/home/dev",
+      env: {},
+      exists: (p) => p === hitPath,
+      readText: () => {
+        throw new Error("ENOENT");
+      },
+      hasCliBin: () => false,
+    });
+    assert.equal(linuxDesktop.detected, true, `expected Linux detection for ${hitPath}`);
+    assert.deepEqual(
+      linuxDesktop.targets.map((t) => [t.source, t.configPath]),
+      [["platform-default", "/home/dev/.rivet/config.json"]],
+    );
+  }
 
   // Non-ASCII channel keys stay inside the contract.
   assert.equal(isManagedChannelKey(channelKeyFor("中文分组/m1")), true);
@@ -254,6 +285,7 @@ test("contract: package.json manifest, icon SVG, bilingual summary, and zero-dep
     "tianshu.agent.js",
     "index.mjs",
     "bridge.mjs",
+    "fs-txn.mjs",
     "targets.mjs",
     "schema.mjs",
     "proc.mjs",

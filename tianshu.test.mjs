@@ -26,7 +26,7 @@ test("agent descriptor points to Magpie control JSON while preserving model pick
   assert.equal(agent.id, "tianshu");
   assert.equal(agent.bin, "tianshu");
   assert.equal(agent.dir, "~/.config/magpie-tianshu");
-  assert.deepEqual(agent.aliases, ["rivet"]);
+  assert.deepEqual(agent.aliases, ["rivet", "tianshu-lyra"]);
   assert.equal(agent.config, CONTROL_FILE);
   assert.equal(agent.format, "json");
   assert.equal(agent.model, "model");
@@ -266,9 +266,9 @@ test("buildTianshuDesired synthesizes selected model absent from catalog without
 });
 
 test("notice mentions both languages and sync/session behavior", () => {
-  assert.match(agent.notice, /Tianshu 4\.1\.54\+/);
+  assert.match(agent.notice, /Tianshu·Lyra/);
+  assert.match(agent.notice, /4\.1\.54\+/);
   assert.match(agent.notice, /session/i);
-  assert.match(agent.notice, /天枢 4\.1\.54\+/);
   assert.match(agent.notice, /新开会话/);
 });
 

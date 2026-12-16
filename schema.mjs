@@ -1,13 +1,12 @@
-// Pure schema and channel-mapping helpers for Tianshu (rivet harness) 4.1.54+.
+// Pure schema and channel-mapping helpers for Tianshu·Lyra 1.0+ (compatible with v4.1.54+).
 //
-// Invariants verified against Tianshu-harness v4.1.54:
+// Core invariants shared across Tianshu·Lyra and v4.1.54+:
 // - `provider.name` MUST equal the provider map key in `provider.providers`:
 //   `stripProviderKeys()` indexes `provider-keys.json` by `provider.name`,
 //   while `injectProviderKeys()` reads by map key, and `resolveCredentials()`
 //   compares `ctx.provider?.name === providerKey`.
-// - Loopback / private network endpoints require `endpointNetworkPolicy` with
-//   `origin === new URL(baseUrl).origin` and `allowPrivateNetwork: true`
-//   (src/config/endpoint-network-schema.ts, src/tools/net/endpoint-policy.ts).
+// - Loopback / private / Fake-IP network endpoints require `endpointNetworkPolicy`
+//   with `origin === new URL(baseUrl).origin` and `allowPrivateNetwork: true`.
 // - Models are split by subscription prefix (`<software>/<model>`) into
 //   `<software>-magpie` channels (`auto/<model>` and bare ids -> `auto-magpie`),
 //   never claiming the literal `"magpie"` key so existing manual providers are
@@ -188,7 +187,7 @@ function isPrivateHost(hostname) {
 }
 
 /**
- * Returns Tianshu 4.1.54's `endpointNetworkPolicy` for local/private gateways,
+ * Returns Tianshu's `endpointNetworkPolicy` for local/private gateways,
  * bound strictly to `url.origin`, or undefined for public endpoints.
  */
 export function endpointNetworkPolicyFor(baseUrl) {
@@ -214,7 +213,7 @@ export function perMillion(value) {
   return Number((n * 1e6).toPrecision(12));
 }
 
-/** Builds Tianshu 4.1.54 `modelCapabilitiesSchema` for a reasoning model. */
+/** Builds Tianshu `modelCapabilitiesSchema` for a reasoning model. */
 export function reasoningCapabilities(efforts) {
   if (!Array.isArray(efforts)) return undefined;
   const levels = [...new Set(efforts.filter((e) => typeof e === "string" && e.trim()).map((e) => e.trim()))];
@@ -230,7 +229,7 @@ export function reasoningCapabilities(efforts) {
   };
 }
 
-/** Maps one Magpie model entry strictly into Tianshu 4.1.54 `modelConfigSchema`. */
+/** Maps one Magpie model entry strictly into Tianshu `modelConfigSchema`. */
 export function buildTianshuModel(model) {
   if (!model || typeof model !== "object" || typeof model.id !== "string" || !model.id.trim()) {
     return undefined;
@@ -292,7 +291,7 @@ export function canonicalJSON(value) {
 
 /**
  * Translates Magpie's `connection.json` control payload into the desired
- * Tianshu 4.1.54+ provider map and default model selection.
+ * Tianshu provider map and default model selection.
  *
  * Returns `null` when disconnected (neither gatewayKey nor baseURL present).
  */
@@ -382,7 +381,7 @@ export function buildTianshuDesired(control, opts = {}) {
     const models = buckets.get(key);
     const hasReasoning = models.some((m) => m.capabilities?.effortFormat === "reasoning_effort");
     const provider = {
-      // Must match map key: 4.1.54 stripProviderKeys / resolveCredentials rely on it.
+      // Must match map key: stripProviderKeys / resolveCredentials rely on it.
       name: key,
       baseUrl,
       ...(networkPolicy ? { endpointNetworkPolicy: networkPolicy } : {}),
@@ -447,7 +446,7 @@ export function buildTianshuDesired(control, opts = {}) {
   };
 }
 
-// Tianshu 4.1.54 schema defaults applied by `modelConfigSchema.transform(...)`
+// Tianshu schema defaults applied by `modelConfigSchema.transform(...)`
 // when loading and saving models into `provider-keys.json`.
 const DEFAULT_CONTEXT_WINDOW = 524_288;
 const DEFAULT_MAX_TOKENS = 65_536;
@@ -500,7 +499,7 @@ function normalizeModelForCompare(model) {
   return out;
 }
 
-/** Checks whether a live model list matches our desired model list after Tianshu 4.1.54 schema defaults. */
+/** Checks whether a live model list matches our desired model list after Tianshu schema defaults. */
 export function modelsEquivalent(liveModels, desiredModels) {
   const live = Array.isArray(liveModels) ? liveModels : [];
   const want = Array.isArray(desiredModels) ? desiredModels : [];
@@ -515,7 +514,7 @@ export function modelsEquivalent(liveModels, desiredModels) {
 
 /**
  * Checks whether a live provider entry in Tianshu's `config.json` already
- * satisfies our desired provider (accounting for Tianshu 4.1.54 migrating
+ * satisfies our desired provider (accounting for Tianshu migrating
  * inline `apiKey` -> `keyRef: <providerKey>` and adding schema defaults).
  */
 export function providerEquivalent(key, live, want, { allowKeyRef = false } = {}) {

@@ -2,6 +2,20 @@
 
 All notable changes to `magpie-agent-tianshu-harness` will be documented in this file.
 
+## [2.6.0] - 2026-12-16
+
+### Added
+- **First-class Tianshu·Lyra 1.0+ alignment** (`tianshu.agent.js`, `targets.mjs`, `doctor.mjs`):
+  - Added `tianshu-lyra` CLI alias alongside `rivet` (`magpie tianshu-lyra <model>`).
+  - Extended macOS (`Tianshu-Lyra.app`) and Linux (`Tianshu-Lyra.AppImage`, `/opt/Tianshu-Lyra/tianshu-desktop`, `tianshu-lyra.desktop`, `~/.local/bin/tianshu-desktop`) O(1) pre-first-launch Desktop auto-detection.
+  - Added contract and unit test coverage for `Tianshu-Lyra` Windows registry uninstall entries, `usageCalibrationFactor` provider field, and Lyra 1.0 IPv6 Fake-IP (`fc00::/18`) `endpointNetworkPolicy`.
+- **Magpie local gateway key-rotation test** (`bridge.test.mjs`): verifies clean re-sync (`apiKey` rewrite + `provider-keys.json` eviction + post-migration convergence) when `gatewayKey` rotates after `keyRef` secrets migration.
+
+### Changed
+- **Refreshed branding & documentation for Tianshu·Lyra 1.0+**: updated [README.md](./README.md), [assets/architecture.svg](./assets/architecture.svg), [assets/channel-sync.svg](./assets/channel-sync.svg), `package.json` metadata/bilingual summary, `doctor.mjs` diagnostics, and [docs/PROJECT_HISTORY.md](./docs/PROJECT_HISTORY.md) to lead with **Tianshu·Lyra 1.0+ (compatible with v4.1.54+)** and removed stale v4.1.54-only open-source maintenance wording.
+- **Extracted `fs-txn.mjs` transaction layer**: moved low-level atomic file I/O, symlink/junction guards, PID-lock reclamation, and crash-recovery journal primitives out of `bridge.mjs` into `fs-txn.mjs` for cleaner modularity and lower maintenance cost.
+- **Upgraded CI Node matrix**: added Node.js `24` to `.github/workflows/ci.yml` (`[20, 22, 24]`).
+
 ## [2.5.3] - 2026-12-06
 
 ### Added

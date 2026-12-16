@@ -1,8 +1,8 @@
-// Magpie Bun companion plugin entry for Tianshu (rivet harness) 4.1.54+.
+// Magpie Bun companion plugin entry for Tianshu·Lyra 1.0+ (compatible with v4.1.54+).
 //
 // `tianshu.agent.js` runs inside Magpie's moejs sandbox and writes intent to
 // `~/.config/magpie-tianshu/connection.json`. This companion runs inside
-// Magpie's shared Bun plugin host, syncing every discovered Tianshu 4.1.54+
+// Magpie's shared Bun plugin host, syncing every discovered Tianshu data
 // root (Desktop portable TianshuData, launcher.json, %LOCALAPPDATA%\.rivet,
 // ~/.rivet) and sibling `provider-keys.json` atomically and reversibly.
 //

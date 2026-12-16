@@ -222,8 +222,8 @@ export async function runDoctor(
     checks.push({
       id: "targets",
       status: "warn",
-      summary: "No Tianshu 4.1.54+ Desktop or CLI installation detected.",
-      hint: "Install Tianshu 4.1.54+ or set MAGPIE_TIANSHU_HOMES / RIVET_HOME for portable directories.",
+      summary: "No Tianshu·Lyra (or v4.1.54+) Desktop or CLI installation detected.",
+      hint: "Install Tianshu·Lyra or set custom-homes / MAGPIE_TIANSHU_HOMES / RIVET_HOME for portable directories.",
     });
   } else {
     const sourceTotals = new Map();

@@ -60,7 +60,7 @@
 
   <!-- Right Panel: Tianshu Providers -->
   <rect x="500" y="68" width="428" height="258" rx="12" fill="#101a33" stroke="#2c4470" stroke-width="1.2"/>
-  <text x="518" y="96" class="t" font-size="13.5" font-weight="700" fill="#f8fafc">天枢 4.1.54+ 供应商列表</text>
+  <text x="518" y="96" class="t" font-size="13.5" font-weight="700" fill="#f8fafc">Tianshu·Lyra 渠道列表</text>
   <text x="720" y="96" class="mono" font-size="10.5" fill="#94a3b8">config.json + provider-keys.json</text>
 
   <!-- Managed sub-panel -->

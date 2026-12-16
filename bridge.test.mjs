@@ -144,8 +144,13 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Tian
     DisplayName    REG_SZ    Tianshu
     DisplayVersion    REG_SZ    4.1.54
     InstallLocation    REG_SZ    "D:\\Apps\\Tianshu"
+
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Tianshu-Lyra
+    DisplayName    REG_SZ    Tianshu-Lyra
+    DisplayVersion    REG_SZ    1.0.0
+    InstallLocation    REG_SZ    "D:\\Apps\\Tianshu-Lyra"
 `;
-  assert.deepEqual(parseWindowsUninstallOutput(regOut), ["D:\\Apps\\Tianshu"]);
+  assert.deepEqual(parseWindowsUninstallOutput(regOut), ["D:\\Apps\\Tianshu", "D:\\Apps\\Tianshu-Lyra"]);
 });
 
 test("discoverTargets finds Windows portable TianshuData + custom registry + launcher.json + platform default without ~/.rivet", () => {
@@ -1333,5 +1338,44 @@ test("startBridge reacts to live GUI settings changes and recovers cleanly from 
     } finally {
       stop();
     }
+  }),
+);
+
+test("syncBridge rotates gatewayKey cleanly after Tianshu·Lyra keyRef secrets migration", () =>
+  withTempDir((tmp) => {
+    const stateDir = path.join(tmp, "state");
+    const rivetHome = path.join(tmp, "rivet");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(rivetHome, { recursive: true });
+    const p = pathsFor({ stateDir });
+    const discoverOpts = { env: { MAGPIE_TIANSHU_HOMES: rivetHome } };
+
+    // 1. Connect with initial local gateway key and simulate Tianshu keyRef migration.
+    writeJson(p.control, {
+      ...connect({ gateway: { v1: gateway.v1, key: "magpie-key-v1" }, model: { id: "provider-a/m1" }, models: [{ id: "provider-a/m1" }] }),
+      model: "provider-a/m1",
+    });
+    assert.equal(syncBridge(p, discoverOpts).targets[0].status, "synced");
+    simulateTianshu4154LoadConfig(rivetHome);
+    assert.equal(syncBridge(p, discoverOpts).targets[0].status, "up_to_date");
+
+    // 2. Rotate gatewayKey (e.g., Magpie toggles "Require a key on this computer too").
+    writeJson(p.control, {
+      ...connect({ gateway: { v1: gateway.v1, key: "magpie-key-v2" }, model: { id: "provider-a/m1" }, models: [{ id: "provider-a/m1" }] }),
+      model: "provider-a/m1",
+    });
+    const rotated = syncBridge(p, discoverOpts);
+    assert.equal(rotated.targets[0].status, "synced");
+
+    const cfgAfter = readJson(path.join(rivetHome, "config.json"));
+    const provAfter = cfgAfter.provider.providers["provider-a-magpie"];
+    assert.equal(provAfter.apiKey, "magpie-key-v2");
+    assert.equal("keyRef" in provAfter, false, "stale keyRef must be cleared so Tianshu re-migrates secrets");
+    const pkAfter = readJson(path.join(rivetHome, "provider-keys.json"));
+    assert.equal("provider-a-magpie" in pkAfter.providers, false, "old provider-keys entry must be evicted on rotation");
+
+    // 3. Re-migration converges cleanly on next pass.
+    simulateTianshu4154LoadConfig(rivetHome);
+    assert.equal(syncBridge(p, discoverOpts).targets[0].status, "up_to_date");
   }),
 );

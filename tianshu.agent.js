@@ -1,11 +1,11 @@
-// Tianshu (天枢 / rivet harness 4.1.54+) agent descriptor for Magpie.
+// Tianshu·Lyra 1.0+ (and v4.1.54+ / rivet harness) agent descriptor for Magpie.
 //
 // This module runs inside Magpie's moejs sandbox: no Node APIs, no external
 // imports. Why it writes a neutral control JSON instead of editing
 // ~/.rivet/config.json directly:
 //
-// 1. Tianshu 4.1.54+ does NOT store its config at ~/.rivet/config.json on
-//    Windows. Its resolution order is:
+// 1. Tianshu·Lyra (and v4.1.54+) does NOT store its config at ~/.rivet/config.json
+//    on Windows. Its resolution order is:
 //      RIVET_CONFIG_PATH / RIVET_HOME
 //      > Desktop portable mode (<installDir>/TianshuData/.rivet)
 //      > Desktop launcher.json (rivetHome)
@@ -13,8 +13,8 @@
 //    A static moejs path string cannot discover Desktop portable dirs,
 //    launcher.json, or synchronize both Desktop and CLI roots.
 //
-// 2. Tianshu 4.1.54+ freezes a provider's model pool into provider-keys.json
-//    on first loadConfig() and reads contractModels() from provider-keys.json
+// 2. Tianshu freezes a provider's model pool into provider-keys.json on first
+//    loadConfig() and reads contractModels() from provider-keys.json
 //    thereafter, ignoring subsequent changes to provider.models in config.json.
 //    The companion Bun bridge (index.mjs / bridge.mjs) keeps both config.json
 //    and provider-keys.json synchronized across every active Tianshu root.
@@ -38,19 +38,19 @@ export const agent = {
   id: "tianshu",
   name: "天枢 Tianshu",
   // `bin` detects Tianshu CLI on PATH; `dir` receives a presence file from
-  // the Bun companion bridge whenever Tianshu Desktop 4.1.54+ or CLI is
-  // installed, so Desktop-only Windows installs are also detected cleanly.
+  // the Bun companion bridge whenever Tianshu·Lyra (or 4.1.54+) Desktop or
+  // CLI is installed, so Desktop-only Windows installs are detected cleanly.
   bin: "tianshu",
   dir: CONTROL_DIR,
-  aliases: ["rivet"],
+  aliases: ["rivet", "tianshu-lyra"],
   config: CONTROL_FILE,
   format: "json",
   model: "model",
   icon: ICON,
-  // rivet sends "Tianshu/1.0 (terminal coding agent)" by default
+  // rivet / Tianshu-Lyra sends "Tianshu/..." user-agent by default
   ua: ["tianshu", "rivet"],
   notice:
-    "Keep Magpie running so the bridge syncs Tianshu 4.1.54+ (Desktop & CLI). Reopen Tianshu's model picker or start a new session to apply changes. 保持 Magpie 运行以便同步天枢 4.1.54+（桌面端与 CLI）；重新打开模型列表或新开会话后生效。",
+    "Keep Magpie running so the bridge syncs Tianshu·Lyra (and v4.1.54+ Desktop/CLI). Reopen the model picker or start a new session to apply changes. 保持 Magpie 运行以便同步 Tianshu·Lyra（兼容 4.1.54+ 桌面端与 CLI）；重新打开模型列表或新开会话后生效。",
   // Native Magpie agent settings (Magpie >= 0.1.51xx). Values are stored under
   // `settings.*` inside connection.json and preserved by Magpie across Connect,
   // Sync, and Disconnect. Explicit environment variables still take precedence.

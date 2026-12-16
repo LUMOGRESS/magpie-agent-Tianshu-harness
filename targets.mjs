@@ -1,8 +1,7 @@
-// Target data-root discovery for Tianshu (rivet harness) 4.1.54+ across
-// Windows, macOS, and Linux.
+// Target data-root discovery for Tianshu·Lyra 1.0+ (compatible with v4.1.54+)
+// across Windows, macOS, and Linux.
 //
-// Exact priority mirrored from Tianshu-harness v4.1.54
-// (src/config/paths.ts & docs/desktop-guide.md):
+// Resolution priority (shared across Tianshu·Lyra and v4.1.54+):
 //   1. Explicit plugin overrides: MAGPIE_TIANSHU_CONFIG / MAGPIE_TIANSHU_HOMES > settings.customHomes
 //   2. Tianshu env overrides:     RIVET_CONFIG_PATH / RIVET_HOME
 //   3. Desktop portable mode:     <installDir>/TianshuData/.rivet (Windows non-Program-Files)
@@ -63,7 +62,7 @@ function pathModFor(platform) {
   return platform === "win32" ? path.win32 : path.posix;
 }
 
-/** Platform default `.rivet` home for Tianshu 4.1.54+. */
+/** Platform default `.rivet` home for Tianshu. */
 export function defaultRivetHome({ platform = process.platform, env = process.env, home = os.homedir() } = {}) {
   const p = pathModFor(platform);
   if (platform === "win32") {
@@ -280,7 +279,7 @@ export function canonicalTargetKey(filePath, platform = process.platform) {
 }
 
 /**
- * Discovers all active Tianshu 4.1.54+ targets (`config.json` + sibling
+ * Discovers all active Tianshu targets (`config.json` + sibling
  * `provider-keys.json`) and reports whether a real Tianshu installation was
  * detected on this machine.
  */
@@ -390,18 +389,30 @@ export function discoverTargets(opts = {}) {
       }
     }
   } else if (platform === "darwin") {
-    if (exists("/Applications/Tianshu.app") || exists(p.join(home, "Applications", "Tianshu.app"))) {
+    const macDesktopCandidates = [
+      "/Applications/Tianshu.app",
+      "/Applications/Tianshu-Lyra.app",
+      p.join(home, "Applications", "Tianshu.app"),
+      p.join(home, "Applications", "Tianshu-Lyra.app"),
+    ];
+    if (macDesktopCandidates.some((candidate) => exists(candidate))) {
       detected = true;
     }
   } else if (platform === "linux") {
     const xdgData = cleanEnvPath(env.XDG_DATA_HOME, platform) || p.join(home, ".local", "share");
     const linuxDesktopCandidates = [
       "/opt/Tianshu/tianshu-desktop",
+      "/opt/Tianshu-Lyra/tianshu-desktop",
       "/usr/bin/tianshu-desktop",
       "/usr/local/bin/tianshu-desktop",
+      p.join(home, ".local", "bin", "tianshu-desktop"),
+      p.join(home, "Applications", "Tianshu-Lyra.AppImage"),
+      p.join(home, "Applications", "Tianshu.AppImage"),
       p.join(xdgData, "applications", "tianshu.desktop"),
+      p.join(xdgData, "applications", "tianshu-lyra.desktop"),
       p.join(xdgData, "applications", `${DESKTOP_IDENTIFIER}.desktop`),
       "/usr/share/applications/tianshu.desktop",
+      "/usr/share/applications/tianshu-lyra.desktop",
       `/usr/share/applications/${DESKTOP_IDENTIFIER}.desktop`,
       p.join(xdgData, "flatpak", "app", DESKTOP_IDENTIFIER),
       `/var/lib/flatpak/app/${DESKTOP_IDENTIFIER}`,
