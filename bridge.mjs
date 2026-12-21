@@ -1,5 +1,5 @@
 // Reversible, atomic multi-root bridge syncing Magpie's control JSON into
-// every active Tianshu·Lyra 1.0+ (and v4.1.54+) installation (Desktop & CLI).
+// every active Tianshu·Lyra 1.0+ installation (Desktop & CLI).
 //
 // Responsibilities:
 // - Discover all Tianshu data roots via targets.mjs (portable TianshuData,

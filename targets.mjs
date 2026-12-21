@@ -1,7 +1,6 @@
-// Target data-root discovery for Tianshu·Lyra 1.0+ (compatible with v4.1.54+)
-// across Windows, macOS, and Linux.
+// Target data-root discovery for Tianshu·Lyra 1.0+ across Windows, macOS, and Linux.
 //
-// Resolution priority (shared across Tianshu·Lyra and v4.1.54+):
+// Resolution priority:
 //   1. Explicit plugin overrides: MAGPIE_TIANSHU_CONFIG / MAGPIE_TIANSHU_HOMES > settings.customHomes
 //   2. Tianshu env overrides:     RIVET_CONFIG_PATH / RIVET_HOME
 //   3. Desktop portable mode:     <installDir>/TianshuData/.rivet (Windows non-Program-Files)

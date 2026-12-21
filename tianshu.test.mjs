@@ -32,6 +32,11 @@ test("agent descriptor points to Magpie control JSON while preserving model pick
   assert.equal(agent.model, "model");
   assert.equal(agent.prefix, undefined);
   assert.deepEqual(agent.ua, ["tianshu", "rivet"]);
+  assert.equal(agent.website, "https://tianshuharness.com");
+  assert.equal(typeof agent.description, "string");
+  assert.ok(agent.description.trim().length > 0);
+  assert.equal(typeof agent.descriptions?.zh, "string");
+  assert.ok(agent.descriptions.zh.trim().length > 0);
 });
 
 test("tianshu.agent.js stays pure moejs (no imports, no Node APIs)", async () => {
@@ -196,7 +201,7 @@ test("buildTianshuModel maps capacities, clamps maxTokens, converts prices, and 
   });
 });
 
-test("buildTianshuDesired splits channels cleanly and preserves exact selected model & 4.1.54 contract", () => {
+test("buildTianshuDesired splits channels cleanly and preserves exact selected model & Tianshu·Lyra contract", () => {
   const control = {
     ...connect({
       gateway,
@@ -266,8 +271,7 @@ test("buildTianshuDesired synthesizes selected model absent from catalog without
 });
 
 test("notice mentions both languages and sync/session behavior", () => {
-  assert.match(agent.notice, /Tianshu·Lyra/);
-  assert.match(agent.notice, /4\.1\.54\+/);
+  assert.match(agent.notice, /Tianshu·Lyra 1\.0\+/);
   assert.match(agent.notice, /session/i);
   assert.match(agent.notice, /新开会话/);
 });
@@ -336,7 +340,7 @@ test("providerEquivalent checks userSaved and stale managed capabilities without
     ),
     false,
   );
-  // Unrelated Tianshu 4.1.54 default capability keys must NOT trigger a rewrite loop.
+  // Unrelated Tianshu·Lyra default capability keys must NOT trigger a rewrite loop.
   assert.equal(
     providerEquivalent("provider-a-magpie", { ...baseLive, capabilities: { thinkingBlock: true } }, want, {
       allowKeyRef: true,

@@ -222,7 +222,7 @@ export async function runDoctor(
     checks.push({
       id: "targets",
       status: "warn",
-      summary: "No Tianshu·Lyra (or v4.1.54+) Desktop or CLI installation detected.",
+      summary: "No Tianshu·Lyra 1.0+ Desktop or CLI installation detected.",
       hint: "Install Tianshu·Lyra or set custom-homes / MAGPIE_TIANSHU_HOMES / RIVET_HOME for portable directories.",
     });
   } else {

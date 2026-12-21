@@ -1,6 +1,6 @@
-// Pure schema and channel-mapping helpers for Tianshu·Lyra 1.0+ (compatible with v4.1.54+).
+// Pure schema and channel-mapping helpers for Tianshu·Lyra 1.0+.
 //
-// Core invariants shared across Tianshu·Lyra and v4.1.54+:
+// Core invariants:
 // - `provider.name` MUST equal the provider map key in `provider.providers`:
 //   `stripProviderKeys()` indexes `provider-keys.json` by `provider.name`,
 //   while `injectProviderKeys()` reads by map key, and `resolveCredentials()`

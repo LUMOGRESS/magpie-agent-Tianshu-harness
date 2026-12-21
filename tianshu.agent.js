@@ -1,10 +1,10 @@
-// Tianshu·Lyra 1.0+ (and v4.1.54+ / rivet harness) agent descriptor for Magpie.
+// Tianshu·Lyra 1.0+ (rivet harness) agent descriptor for Magpie.
 //
 // This module runs inside Magpie's moejs sandbox: no Node APIs, no external
 // imports. Why it writes a neutral control JSON instead of editing
 // ~/.rivet/config.json directly:
 //
-// 1. Tianshu·Lyra (and v4.1.54+) does NOT store its config at ~/.rivet/config.json
+// 1. Tianshu·Lyra 1.0+ does NOT store its config at ~/.rivet/config.json
 //    on Windows. Its resolution order is:
 //      RIVET_CONFIG_PATH / RIVET_HOME
 //      > Desktop portable mode (<installDir>/TianshuData/.rivet)
@@ -38,8 +38,8 @@ export const agent = {
   id: "tianshu",
   name: "天枢 Tianshu",
   // `bin` detects Tianshu CLI on PATH; `dir` receives a presence file from
-  // the Bun companion bridge whenever Tianshu·Lyra (or 4.1.54+) Desktop or
-  // CLI is installed, so Desktop-only Windows installs are detected cleanly.
+  // the Bun companion bridge whenever Tianshu·Lyra Desktop or CLI is
+  // installed, so Desktop-only Windows installs are detected cleanly.
   bin: "tianshu",
   dir: CONTROL_DIR,
   aliases: ["rivet", "tianshu-lyra"],
@@ -50,7 +50,14 @@ export const agent = {
   // rivet / Tianshu-Lyra sends "Tianshu/..." user-agent by default
   ua: ["tianshu", "rivet"],
   notice:
-    "Keep Magpie running so the bridge syncs Tianshu·Lyra (and v4.1.54+ Desktop/CLI). Reopen the model picker or start a new session to apply changes. 保持 Magpie 运行以便同步 Tianshu·Lyra（兼容 4.1.54+ 桌面端与 CLI）；重新打开模型列表或新开会话后生效。",
+    "Keep Magpie running so the bridge syncs Tianshu·Lyra 1.0+ (Desktop & CLI). Reopen the model picker or start a new session to apply changes. 保持 Magpie 运行以便同步 Tianshu·Lyra 1.0+（桌面端与 CLI）；重新打开模型列表或新开会话后生效。",
+  // Official agent homepage and bilingual intro shown in Magpie Agents -> Details (>= 0.1.66xx).
+  website: "https://tianshuharness.com",
+  description:
+    "Tianshu·Lyra (rivet harness): desktop and terminal coding agent with Cognitive Virtual Machine (CVM) execution, screen control, and multi-channel provider studio.",
+  descriptions: {
+    zh: "天枢 Tianshu·Lyra：内置认知执行环境（CVM）、屏幕控制与多渠道模型工作台的桌面与终端编程智能体。",
+  },
   // Native Magpie agent settings (Magpie >= 0.1.51xx). Values are stored under
   // `settings.*` inside connection.json and preserved by Magpie across Connect,
   // Sync, and Disconnect. Explicit environment variables still take precedence.

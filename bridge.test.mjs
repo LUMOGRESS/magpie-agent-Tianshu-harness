@@ -44,14 +44,14 @@ function readJson(file) {
 }
 
 /**
- * Simulates Tianshu 4.1.54's `loadConfig()` side effects on disk:
+ * Simulates Tianshu·Lyra 1.0+'s `loadConfig()` side effects on disk:
  * 1. `migrateInlineApiKeys`: moves plaintext `apiKey` to encrypted secrets.json
  *    and replaces it with `keyRef: <providerKey>`.
  * 2. Zod defaults: adds `thinking`, `maxTokens`, `unsupported`, and model defaults.
  * 3. `injectProviderKeys`: writes provider's `keys[0]` snapshot into `provider-keys.json`
  *    if absent, or shadows `provider.keys` from existing `provider-keys.json`.
  */
-function simulateTianshu4154LoadConfig(rivetHome) {
+function simulateTianshuLoadConfig(rivetHome) {
   const configPath = path.join(rivetHome, "config.json");
   const pkPath = path.join(rivetHome, "provider-keys.json");
   const cfg = readJson(configPath);
@@ -101,7 +101,7 @@ function simulateTianshu4154LoadConfig(rivetHome) {
   if (cfgChanged) writeJson(configPath, cfg);
   if (pkChanged) writeJson(pkPath, pk);
 
-  // Return effective contractModels view (identical to Tianshu 4.1.54 contractModels()).
+  // Return effective contractModels view (identical to Tianshu·Lyra contractModels()).
   const effectiveModels = {};
   for (const [key, prov] of Object.entries(cfg.provider?.providers ?? {})) {
     if (!prov || typeof prov !== "object") continue;
@@ -114,7 +114,7 @@ function simulateTianshu4154LoadConfig(rivetHome) {
   return { cfg, pk, effectiveModels };
 }
 
-test("targets.mjs mirrors Tianshu 4.1.54+ Windows/macOS/Linux resolution rules", () => {
+test("targets.mjs mirrors Tianshu·Lyra 1.0+ Windows/macOS/Linux resolution rules", () => {
   assert.equal(
     defaultRivetHome({ platform: "win32", env: { LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local" }, home: "C:\\Users\\Alice" }),
     "C:\\Users\\Alice\\AppData\\Local\\.rivet",
@@ -142,7 +142,7 @@ test("targets.mjs mirrors Tianshu 4.1.54+ Windows/macOS/Linux resolution rules",
   const regOut = `
 HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Tianshu
     DisplayName    REG_SZ    Tianshu
-    DisplayVersion    REG_SZ    4.1.54
+    DisplayVersion    REG_SZ    1.0.0
     InstallLocation    REG_SZ    "D:\\Apps\\Tianshu"
 
 HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Tianshu-Lyra
@@ -213,13 +213,13 @@ test("syncBridge does not create files when Tianshu is not installed", () =>
   }),
 );
 
-test("full 4.1.54 multi-root lifecycle: connect, Tianshu migration convergence, catalog update, provider-keys sync, and lossless restore", () =>
+test("full Tianshu·Lyra multi-root lifecycle: connect, Tianshu migration convergence, catalog update, provider-keys sync, and lossless restore", () =>
   withTempDir((tmp) => {
   const stateDir = path.join(tmp, "magpie-tianshu");
   const desktopHome = path.join(tmp, "Tianshu", "TianshuData", ".rivet");
   const cliHome = path.join(tmp, "LocalAppData", ".rivet");
 
-  // Seed Desktop 4.1.54 with realistic user config: manual "magpie", "custom-api",
+  // Seed Desktop with realistic user config: manual "magpie", "custom-api",
   // null preset tombstones, MCP servers, and an existing provider-keys.json.
   const initialDesktopCfg = {
     provider: {
@@ -303,8 +303,8 @@ test("full 4.1.54 multi-root lifecycle: connect, Tianshu migration convergence, 
   assert.equal(cCfg1.provider.default, "provider-a-magpie");
   assert.equal(cCfg1.agent.defaultModel, "provider-a-magpie:provider-a/model-pro");
 
-  // Step 2: Tianshu 4.1.54 boots and migrates apiKey -> keyRef and writes provider-keys.json.
-  const loaded1 = simulateTianshu4154LoadConfig(desktopHome);
+  // Step 2: Tianshu·Lyra boots and migrates apiKey -> keyRef and writes provider-keys.json.
+  const loaded1 = simulateTianshuLoadConfig(desktopHome);
   assert.equal(loaded1.cfg.provider.providers["provider-a-magpie"].apiKey, undefined);
   assert.equal(loaded1.cfg.provider.providers["provider-a-magpie"].keyRef, "provider-a-magpie");
   assert.deepEqual(loaded1.effectiveModels["provider-a-magpie"], ["provider-a/model-pro"]);
@@ -348,8 +348,8 @@ test("full 4.1.54 multi-root lifecycle: connect, Tianshu migration convergence, 
   assert.deepEqual(dPk2.providers["custom-api"], initialDesktopPk.providers["custom-api"]);
   assert.deepEqual(dPk2.providers.magpie, initialDesktopPk.providers.magpie);
 
-  // Tianshu 4.1.54 reloads -> IMMEDIATELY sees the new model (not shadowed by old provider-keys.json)!
-  const loaded2 = simulateTianshu4154LoadConfig(desktopHome);
+  // Tianshu·Lyra reloads -> IMMEDIATELY sees the new model (not shadowed by old provider-keys.json)!
+  const loaded2 = simulateTianshuLoadConfig(desktopHome);
   assert.deepEqual(loaded2.effectiveModels["provider-a-magpie"], [
     "provider-a/model-pro",
     "provider-a/model-next",
@@ -715,7 +715,7 @@ test("self-heals empty or disabled provider-keys entries, userSaved drift, and c
     model: "provider-a/m1",
   });
   syncBridge(p, discoverOpts);
-  simulateTianshu4154LoadConfig(rivetHome);
+  simulateTianshuLoadConfig(rivetHome);
   assert.equal(syncBridge(p, discoverOpts).targets[0].status, "up_to_date");
 
   // 1. Empty provider-keys array []
@@ -726,14 +726,14 @@ test("self-heals empty or disabled provider-keys entries, userSaved drift, and c
   assert.equal("provider-a-magpie" in readJson(path.join(rivetHome, "provider-keys.json")).providers, false);
 
   // 2. Disabled provider-keys entry (enabled: false)
-  simulateTianshu4154LoadConfig(rivetHome);
+  simulateTianshuLoadConfig(rivetHome);
   const pk2 = readJson(path.join(rivetHome, "provider-keys.json"));
   pk2.providers["provider-a-magpie"][0].enabled = false;
   writeJson(path.join(rivetHome, "provider-keys.json"), pk2);
   assert.equal(syncBridge(p, discoverOpts).targets[0].status, "synced");
 
   // 3. userSaved flipped to false
-  simulateTianshu4154LoadConfig(rivetHome);
+  simulateTianshuLoadConfig(rivetHome);
   const cfg3 = readJson(path.join(rivetHome, "config.json"));
   cfg3.provider.providers["provider-a-magpie"].userSaved = false;
   writeJson(path.join(rivetHome, "config.json"), cfg3);
@@ -741,7 +741,7 @@ test("self-heals empty or disabled provider-keys entries, userSaved drift, and c
   assert.equal(readJson(path.join(rivetHome, "config.json")).provider.providers["provider-a-magpie"].userSaved, true);
 
   // 4. Cleared provider.default and agent.defaultModel
-  simulateTianshu4154LoadConfig(rivetHome);
+  simulateTianshuLoadConfig(rivetHome);
   const cfg4 = readJson(path.join(rivetHome, "config.json"));
   cfg4.provider.default = "";
   cfg4.agent.defaultModel = "";
@@ -881,7 +881,7 @@ test("runDoctor diagnoses healthy targets, drift, conflicting plugins, and never
     model: "provider-a/m1",
   });
   syncBridge(p, discoverOpts);
-  simulateTianshu4154LoadConfig(rivetHome);
+  simulateTianshuLoadConfig(rivetHome);
 
   // 1. Healthy state
   const healthy = await runDoctor(p, {
@@ -940,7 +940,7 @@ test("reaps externally injected orphaned *-magpie channel even when state.json a
     model: "provider-a/m1",
   });
   syncBridge(p, discoverOpts);
-  simulateTianshu4154LoadConfig(rivetHome);
+  simulateTianshuLoadConfig(rivetHome);
   assert.equal(syncBridge(p, discoverOpts).targets[0].status, "up_to_date");
 
   // Inject an untracked orphaned *-magpie channel while state.json already exists.
@@ -963,7 +963,7 @@ test("reaps externally injected orphaned *-magpie channel even when state.json a
   assert.equal("rogue-sub-magpie" in readJson(path.join(rivetHome, "provider-keys.json")).providers, false);
 
   // Must converge on the very next pass (zero rewrite loop).
-  simulateTianshu4154LoadConfig(rivetHome);
+  simulateTianshuLoadConfig(rivetHome);
   assert.equal(syncBridge(p, discoverOpts).targets[0].status, "up_to_date");
   }),
 );
@@ -1048,7 +1048,7 @@ test("empty catalog with pre-existing empty agent.defaultModel converges without
   const cfg1 = readJson(path.join(rivetHome, "config.json"));
   assert.equal("defaultModel" in cfg1.agent, false, "broken empty defaultModel should be deleted, not restored");
 
-  simulateTianshu4154LoadConfig(rivetHome);
+  simulateTianshuLoadConfig(rivetHome);
   const second = syncBridge(p, discoverOpts);
   assert.equal(second.targets[0].status, "up_to_date", "must converge with zero rewrite loop");
   }),
@@ -1356,7 +1356,7 @@ test("syncBridge rotates gatewayKey cleanly after Tianshu·Lyra keyRef secrets m
       model: "provider-a/m1",
     });
     assert.equal(syncBridge(p, discoverOpts).targets[0].status, "synced");
-    simulateTianshu4154LoadConfig(rivetHome);
+    simulateTianshuLoadConfig(rivetHome);
     assert.equal(syncBridge(p, discoverOpts).targets[0].status, "up_to_date");
 
     // 2. Rotate gatewayKey (e.g., Magpie toggles "Require a key on this computer too").
@@ -1375,7 +1375,7 @@ test("syncBridge rotates gatewayKey cleanly after Tianshu·Lyra keyRef secrets m
     assert.equal("provider-a-magpie" in pkAfter.providers, false, "old provider-keys entry must be evicted on rotation");
 
     // 3. Re-migration converges cleanly on next pass.
-    simulateTianshu4154LoadConfig(rivetHome);
+    simulateTianshuLoadConfig(rivetHome);
     assert.equal(syncBridge(p, discoverOpts).targets[0].status, "up_to_date");
   }),
 );

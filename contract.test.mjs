@@ -1,6 +1,6 @@
 // Schema, provider-keys, and path-precedence contract snapshot tests pinned to
-// Tianshu·Lyra 1.0+ (originating in v4.1.54). Update these assertions intentionally
-// when tracking future Tianshu·Lyra configuration schema changes.
+// Tianshu·Lyra 1.0+. Update these assertions intentionally when tracking future
+// Tianshu·Lyra configuration schema changes.
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -77,8 +77,8 @@ function assertStrictContract(desired) {
   for (const [key, prov] of Object.entries(desired.providersByKey)) {
     assert.equal(isManagedChannelKey(key), true, `channel key ${key} must be in managed namespace`);
     assert.notEqual(key, "magpie", "must never claim literal 'magpie' key");
-    assert.equal(prov.name, key, "4.1.54 invariant: provider.name === map key");
-    assert.equal(prov.userSaved, true, "4.1.54 invariant: userSaved === true");
+    assert.equal(prov.name, key, "Lyra invariant: provider.name === map key");
+    assert.equal(prov.userSaved, true, "Lyra invariant: userSaved === true");
     assert.equal(prov.protocol, "openai");
 
     for (const field of Object.keys(prov)) {
@@ -198,7 +198,7 @@ test("contract: optional channel policies (single mode and prefix exclusion) pre
   assert.deepEqual(resolveChannelPolicy({}), { mode: "split", excludePrefixes: [] });
 });
 
-test("contract: cross-platform Tianshu·Lyra (and v4.1.54+) path resolution & IPv6 Fake-IP policy", () => {
+test("contract: cross-platform Tianshu·Lyra 1.0+ path resolution & IPv6 Fake-IP policy", () => {
   assert.equal(
     defaultRivetHome({ platform: "win32", env: { LOCALAPPDATA: "C:\\Users\\Dev\\AppData\\Local" }, home: "C:\\Users\\Dev" }),
     "C:\\Users\\Dev\\AppData\\Local\\.rivet",
@@ -372,4 +372,21 @@ test("contract: agent.settings strictly satisfies Magpie internal/agentplug/agen
   // connect() must never write into any setting's root path.
   const connOut = connect({ gateway, model: { id: "auto/default" }, models: [{ id: "auto/default" }] });
   assert.equal("settings" in connOut, false);
+});
+
+test("contract: agent.website and descriptions satisfy Magpie internal/agentplug/agentplug.go Desc.check()", () => {
+  assert.equal(typeof agent.website, "string");
+  assert.match(agent.website, /^https?:\/\/\S+$/i);
+  assert.equal(typeof agent.description, "string");
+  assert.ok(agent.description.trim().length > 0);
+  assert.equal(typeof agent.descriptions, "object");
+  assert.ok(agent.descriptions !== null && !Array.isArray(agent.descriptions));
+  assert.equal(typeof agent.descriptions.zh, "string");
+  assert.ok(agent.descriptions.zh.trim().length > 0);
+  for (const [lang, text] of Object.entries(agent.descriptions)) {
+    assert.ok(lang.trim().length > 0);
+    assert.equal(typeof text, "string");
+    assert.equal(text, text.trim());
+    assert.ok(text.length > 0);
+  }
 });

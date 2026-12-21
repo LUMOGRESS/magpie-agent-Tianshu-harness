@@ -2,6 +2,16 @@
 
 All notable changes to `magpie-agent-tianshu-harness` will be documented in this file.
 
+## [2.6.1] - 2026-12-21
+
+### Added
+- **Magpie Agent Details metadata** (`tianshu.agent.js`): declared `website`, `description`, and `descriptions.zh` (`yetone/magpie` `7edfc28`, Magpie `>= 0.1.66xx`) so Agents → Details displays Tianshu·Lyra's official homepage and bilingual introduction, with full contract & unit test coverage.
+
+### Changed
+- **Reliable cross-platform CI matrix** (`.github/workflows/ci.yml`): kept full Node `20 / 22 / 24` coverage on Ubuntu and Windows while running `macos-latest` on Node `24` (7 jobs total) to avoid GitHub macOS arm64 queue timeout cancellations.
+- **Updated plugin discovery docs** (`docs/PROJECT_HISTORY.md`): reflected `magpie-community/plugins` moving external plugins to GitHub `magpie-plugin` topic + npm auto-discovery (`812a8c0`).
+- **Refocused documentation and metadata on Tianshu·Lyra 1.0+**: removed legacy 4.x framing from `README.md`, `assets/architecture.svg`, `package.json`, `tianshu.agent.js`, `doctor.mjs`, and `docs/PROJECT_HISTORY.md`.
+
 ## [2.6.0] - 2026-12-16
 
 ### Added
